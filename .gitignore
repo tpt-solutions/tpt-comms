@@ -16,3 +16,7 @@ Desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# tpt-comms local data: the database, its backups and uploaded files
+data/
+*.sqlite3
