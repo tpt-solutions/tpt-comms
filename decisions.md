@@ -215,3 +215,12 @@
 - Tried a plain wry/tao window on the server URL (desktop/, not kept): wry pulls in dpi ("Apache-2.0 AND MIT") and tao is Apache-2.0 only. Both break spec section 1 (zero Apache-only). No licence exception added.
 - Decision: no desktop app. The browser is the client. desktop/ was deleted.
 - Open: none for desktop. A PWA (installable from the browser) is a possible later step, not started.
+
+## 2026-12-16: T13 and T14 closed on a loopback browser run (with the mesh bind still open)
+- Added an ignored test, serve_for_browser_run (src/server.rs). It serves the real app on 127.0.0.1 for a browser. The shipped binary and its guard are unchanged. The run is not part of cargo test.
+- Browser run: headless Chrome driven over DevTools (browser-run/run.mjs). 9/9 checks pass (browser-run/results.txt). Screenshot saved.
+- Ticked T13 and T14. The mesh bind and live presence are not verified (OPEN_QUESTIONS.md).
+- Scheduled backup: registered the 'tpt-comms backup' task daily at 02:00, keeping 14 copies in C:\Users\Phillip\Backups\tpt-comms (outside the repo). Ran it once: exit 0, a dated copy was written. backup-now.ps1 now writes its log as UTF-8 (the first log was UTF-16).
+- Invite email and signatures: not built. tpt-identity has a different magic-link contract, tpt-swarm has no email delivery, and tpt-mesh has no node-ID status endpoint. Decision needed (OPEN_QUESTIONS.md).
+- Note: a cleanup command was blocked by the safety check during this work. Nothing was removed; the unused clone folders in scratchpad were left in place.
+

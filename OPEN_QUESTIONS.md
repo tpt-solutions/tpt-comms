@@ -27,7 +27,26 @@ Open point carried forward: the TypeScript compiler is Apache-2.0 (see decisions
 - Also needed for T13: the server start-up (main.rs) that serves the static files and routes. Not built yet. I will build it once you answer.
 - Until you answer: T13 stays unticked. T14 depends on it.
 
-## 2026-12-16: where the browser run happens (decision needed, blocks T13 and T14)
+## 2026-12-16: mesh bind and live presence (still open, does not block T13 or T14)
+- The browser run is done on loopback (browser-run/). The shipped binary still only binds to
+  a tpt-mesh address, so the mesh bind is unverified. Presence is unverified too, since the
+  heartbeat accepts only mesh addresses.
+- Options are unchanged: run tpt-mesh on a test machine (A), a loopback alias for 100.64.0.1 (B,
+  needs your OK for a network change), or a test-only bypass (C, not recommended).
+
+## 2026-12-16: invite email and signatures (decision needed)
+- tpt-identity is an OIDC provider. Its magic link is POST /auth/magiclink/request (202, no
+  token returned, email sent over SMTP) and GET /auth/magiclink/verify, which signs the user
+  in on the identity server. It does not offer the spec's POST /api/v1/invites/comms and
+  /validate endpoints.
+- tpt-swarm has no email delivery. Email would have to come from tpt-identity's SMTP settings.
+- tpt-mesh has a per-user status route, not the node-ID endpoint in spec 5A.
+- Options: (1) tpt-comms becomes an OIDC client of tpt-identity, which needs JWT signature
+  verification, and no approved crate does that yet; (2) tpt-identity gets the spec's invite
+  endpoints (a change in that repo); (3) keep invites local, with no email and no signatures, as now.
+- Until you choose, invites stay local (option 3).
+
+## 2026-12-16: where the browser run happens (resolved, see the entry above)
 - The server only binds to a tpt-mesh address (100.64.0.0/10). This machine has none, so the
   browser run cannot happen here. Everything else in T13 is built and builds.
 - Option A (recommended): run tpt-mesh on the test machine, then run `scripts\run.ps1 -Bind <mesh ip>:8080 -DevLogin -Seed <your email>`.

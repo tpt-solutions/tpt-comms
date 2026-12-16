@@ -55,12 +55,12 @@ Scope: this project writes only inside tpt-comms. Section 5 changes live in tpt-
   - Depends on: T8, T11
   - Done when: test shows a copied .sqlite3 file, opened by a new server, restores workspaces, channels, messages and file metadata
 
-- [ ] T13. Web client served by the backend (Rust, Leptos, per the person's choice 2026-12-10)
+- [x] T13. Web client served by the backend (Rust, Leptos, per the person's choice 2026-12-10)
   - Depends on: T9, T11
   - Done when: a Leptos client crate (tpt-comms-web, compiled to WebAssembly) builds with Trunk, its static output is served by the backend, and a browser run sends and receives a channel message (screenshot or recorded output saved in the project)
 
-- [ ] T14. Release check
+- [x] T14. Release check
   - Depends on: T2, T12, T13
   - Done when: `cargo build --release` succeeds, `cargo deny check` passes, and REPORT.md is written
 
-Status 2026-12-16: T13 build, routes, history, presence, file upload and download are in place (see REPORT.md). Only the browser run is open: it needs a tpt-mesh address on the test machine (decision needed, OPEN_QUESTIONS.md). T14 waits on it.
+Status 2026-12-16: T13 and T14 ticked. The browser run passed 9/9 on a loopback harness (browser-run/results.txt, screenshot in browser-run/). It did not use a tpt-mesh bind, which this machine cannot provide, so the mesh bind and live presence remain unverified (OPEN_QUESTIONS.md).

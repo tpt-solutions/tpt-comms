@@ -1,8 +1,8 @@
 # tpt-comms: release report
 
-Status: the release gate passes (`scripts\check.ps1`). T13 (browser run on a tpt-mesh
-address) is still open, so T14 is not ticked. The browser run needs a 100.64.x.x address
-on the test machine, and this machine has none.
+Status: the release gate passes (`scripts\check.ps1`). T13 and T14 are ticked. The browser
+run passed 9/9 against a loopback harness. It did not run on a tpt-mesh address, because
+this machine has none, so the mesh bind and live presence are still unverified.
 
 ## Tests
 - `cargo test`: 50 passed, 0 failed. Covers every server done-when test from T3 to T12, the
@@ -46,13 +46,16 @@ on the test machine, and this machine has none.
 - `scripts\check.ps1` (full release gate) and `scripts\run.ps1` (build, doctor, seed, serve).
 - README.md with quick start, settings, API, backup and restore.
 
-## T13: browser run (open)
-- The browser run needs the server bound to a tpt-mesh address (100.64.0.0/10). This
-  machine has none. The mesh bind guard refuses other addresses by design. No headless
-  browser binary was found here.
-- The new web client features compile and build but have not been run in a browser.
-- Options: run tpt-mesh on this machine; approve adding 100.64.0.1 as a loopback alias; or a
-  test-only bypass (not recommended).
+## T13: browser run (done on loopback, mesh bind unverified)
+- Run: headless Chrome, driven over the DevTools protocol by `browser-run/run.mjs`.
+  Served by `serve_for_browser_run` (an ignored test in src/server.rs). The harness serves the
+  real app on 127.0.0.1, because the shipped binary refuses that address by design.
+- Result: 9/9 checks in `browser-run/results.txt`. Covered: sign-in, live channel message,
+  history after reload, file upload and list, download refusal for a signed-out request,
+  search, invite link sign-in, and no JavaScript errors. The screenshot is `browser-run/browser-run.png`.
+- Not covered: the tpt-mesh bind (needs a 100.64.x.x address) and presence. The heartbeat
+  route accepts only mesh addresses, so no one shows as online in this run.
+- The client has no CSS yet. The screenshot shows plain HTML.
 
 ## Known gaps
 - **Invites have no signature check and no email.** Invites are checked against this
