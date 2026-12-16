@@ -27,7 +27,7 @@ this machine has none, so the mesh bind and live presence are still unverified.
 ## Follow-ups (2026-12-16, second pass)
 - Scheduled backup: `backup-to` with pruning, `scripts\backup-now.ps1`, `scripts\schedule-backup.ps1`.
   The task is not registered on the build machine; the wrapper was tested.
-- Admin invite links: `POST /api/invites`, `POST /api/invites/accept`. Stored hashed, single use, 15 minutes. No email.
+- Admin invite links: `POST /api/invites` emails the link (never shown to the admin), `POST /api/invites/accept`. Signed with HMAC-SHA256 under a server key, stored hashed, single use, 15 minutes. Mail goes through `TPT_COMMS_SMTP` (plain SMTP on the mesh) or to `data/outbox`.
 - Message search: `GET /api/search` (FTS5, members' channels only, channel messages only). Index rebuilt on first open.
 - Bot posts: admin creates a bot for one channel (`POST /api/bots`), bot posts with a Bearer token (`POST /api/bot/messages`), revoke with `POST /api/bots/{id}/revoke`.
 - Web client: invite acceptance from the link, admin invite form, channel search.
@@ -50,17 +50,19 @@ this machine has none, so the mesh bind and live presence are still unverified.
 - Run: headless Chrome, driven over the DevTools protocol by `browser-run/run.mjs`.
   Served by `serve_for_browser_run` (an ignored test in src/server.rs). The harness serves the
   real app on 127.0.0.1, because the shipped binary refuses that address by design.
-- Result: 9/9 checks in `browser-run/results.txt`. Covered: sign-in, live channel message,
+- Result: 11/11 checks in `browser-run/results.txt`. Covered: sign-in, live channel message,
   history after reload, file upload and list, download refusal for a signed-out request,
-  search, invite link sign-in, and no JavaScript errors. The screenshot is `browser-run/browser-run.png`.
+  search, invite (the page shows a status line only; the link is read from the outbox folder,
+  then the newcomer signs in), and no JavaScript errors. The screenshot is `browser-run/browser-run.png`.
 - Not covered: the tpt-mesh bind (needs a 100.64.x.x address) and presence. The heartbeat
   route accepts only mesh addresses, so no one shows as online in this run.
 - The client has no CSS yet. The screenshot shows plain HTML.
 
 ## Known gaps
-- **Invites have no signature check and no email.** Invites are checked against this
-  server's table (hashed, single use, 15 minutes). The tpt-identity signature check and
-  tpt-swarm email still need to be wired in. Accepting an invite is not rate-limited.
+- **Invites use an internal signature and mail, not the spec's.** tpt-identity and tpt-swarm do not
+  offer the spec's contract, so tpt-comms signs (HMAC-SHA256) and sends the email itself. The relay
+  path is plain SMTP with no TLS, relying on the mesh. The outbox folder holds live links: keep it
+  private. Accepting an invite is not rate-limited.
 - **Sign-in by email is the dev stand-in.** `TPT_COMMS_DEV_LOGIN=1` turns it on. It must be
   reviewed before any use beyond testing.
 - **Search skips direct messages.** Only channel messages are indexed for search.

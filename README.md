@@ -51,6 +51,13 @@ All commands use the same settings as the server (see below).
 | `TPT_COMMS_WEB` | `web/dist` | The built web client. |
 | `TPT_COMMS_DEV_LOGIN` | off | Set to `1` to enable sign-in by email with no check. For testing only. |
 | `TPT_COMMS_BACKUP_KEEP` | `14` | How many dated copies `backup-to` keeps. |
+| `TPT_COMMS_SMTP` | unset | `host:port` of a mail relay on the mesh. Invite emails are sent through it, with no TLS and no login. Unset means the outbox (below). |
+| `TPT_COMMS_MAIL_FROM` | `tpt-comms@localhost` | The sender address on invite emails. |
+| `TPT_COMMS_PUBLIC_URL` | `http://<TPT_COMMS_BIND>` | The address put in invite links, for example `http://100.64.0.1:8080`. |
+
+**Outbox.** With no `TPT_COMMS_SMTP`, each invite email is written to `data\outbox\` as a
+`.eml` file. The file holds a live invite link. Keep that folder private, and delete files once
+they are used. The outbox is the only delivery path until a relay is set.
 
 ## Using it
 
@@ -63,9 +70,10 @@ All commands use the same settings as the server (see below).
   file's SHA-256 is checked on download.
 - **Search.** The search box searches the open channel. Every word you type must match.
   Direct messages are not searched.
-- **Invites.** An admin types an email in "Invite someone" and gets a link. Send it to them
-  yourself (there is no email yet). The link works once, within 15 minutes. Opening it
-  creates their account, adds them to #general and signs them in.
+- **Invites.** An admin types an email in "Invite someone". The server emails the link to that
+  address (through `TPT_COMMS_SMTP`, or to the outbox folder). The admin never sees the link.
+  The link works once, within 15 minutes. Opening it creates the account, adds the person to
+  #general and signs them in. If the email cannot be sent, no invite is kept.
 - **Bots.** An admin creates a bot for one channel and gets its token once. The bot posts with
   `Authorization: Bearer <token>`. Its messages show live to the channel. Revoke a bot to stop it.
 
@@ -87,7 +95,7 @@ All routes need a session cookie (from sign-in) except `/api/health`.
 | `GET /api/files/{id}` | member | Download. |
 | `POST /api/presence/heartbeat` | signed in, from the session's mesh address | Presence heartbeat. |
 | `GET /api/search?q=..&channel=..` | signed in | Search channel messages you can see. `channel` is optional. |
-| `POST /api/invites` `{"email","role"}` | admin | Create an invite. Returns `201 {"token","path"}`. |
+| `POST /api/invites` `{"email","role"}` | admin | Create an invite and email the link. Returns `201 {"sent_to","delivery","expires_in_seconds"}`. No token or link in the reply. 503 if the mail could not be sent. |
 | `POST /api/invites/accept` `{"token"}` | no session | Accept an invite. Returns 200 and sets the session cookie. 410 if expired or used. |
 | `POST /api/bots` `{"name","channel_id"}` | admin | Create a bot. Returns `201 {"user_id","token"}`. The token is shown once. |
 | `POST /api/bots/{user_id}/revoke` | admin | Stop a bot's token. Returns 204. |
@@ -113,7 +121,7 @@ All routes need a session cookie (from sign-in) except `/api/health`.
 ```powershell
 .\scripts\check.ps1              # web build, tests, release build, licence and advisory audit
 .\scripts\check.ps1 -SkipDeny    # the same, without the audit (for offline work)
-cargo test                       # server tests only (36 tests)
+cargo test                       # server tests only (60 tests; 1 ignored browser harness)
 ```
 
 The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.md) and
@@ -121,10 +129,12 @@ The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.
 
 ## Known limits
 
-- Invites are issued and checked here, not by tpt-identity. There is no email, and there is
-  no signature check. Keep the link private. Accepting an invite is not rate-limited.
+- Invites are signed and checked here (HMAC-SHA256 with a server key), not by tpt-identity
+  (see decisions.md). The mail relay is plain SMTP with no TLS, so it relies on the mesh. Accepting
+  an invite is not rate-limited.
 - Sign-in by email (`TPT_COMMS_DEV_LOGIN`) is still a stand-in for testing.
-- The live browser check is not done. It needs a tpt-mesh address on the test machine.
+- The browser run (`browser-run/`) passes on loopback only. The mesh bind is not tested: it needs
+  a tpt-mesh address on the test machine (see OPEN_QUESTIONS.md).
 - Presence is from browser heartbeats. The tpt-mesh node check is not built yet.
 - Sessions are stored in plain text in the database file. Keep the file private.
 

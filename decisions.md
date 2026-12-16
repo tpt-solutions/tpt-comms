@@ -224,3 +224,15 @@
 - Invite email and signatures: not built. tpt-identity has a different magic-link contract, tpt-swarm has no email delivery, and tpt-mesh has no node-ID status endpoint. Decision needed (OPEN_QUESTIONS.md).
 - Note: a cleanup command was blocked by the safety check during this work. Nothing was removed; the unused clone folders in scratchpad were left in place.
 
+
+## 2026-12-16: internal invite signing and email (replaces the external contract for now)
+- The external repos do not match spec 5B: tpt-identity is an OIDC magic-link provider (no /api/v1/invites/comms or /validate), tpt-swarm has no email, tpt-mesh has no node-ID endpoint. Asked to build internal versions instead, so tpt-comms no longer waits on them for invites.
+- Signing: spec 5B says Ed25519 JWT. No approved crate provides Ed25519, and only this server checks these tokens. Chosen: HMAC-SHA256 (RFC 2104) built on the approved sha2 crate (src/signing.rs). The 32-byte key is random, created once, and kept in the settings table. Checked against RFC 4231 test vectors 1 and 2. No new crate.
+- Token: hex(payload).hex(mac), where payload = "email\nrole\nissued_at\njti". The invites row (keyed by SHA-256 of the token) makes it single use. Deleting the row revokes it. Deleting the key would invalidate every pending invite (none are kept past 15 minutes anyway).
+- Delivery: the admin never sees the link. The server emails it. Two paths, picked at start-up (src/mail.rs): TPT_COMMS_SMTP=host:port sends through a relay on the mesh with plain SMTP (no TLS, no AUTH, since the mesh tunnel is the transport and the relay must accept mesh addresses only). Without it, each email is written to data/outbox/*.eml. The outbox holds live links, so the folder must be private.
+- Failed send: the invite is deleted and the admin gets 503. A relay that accepts the message but drops the connection before replying also gets a revoked link. That fails safe.
+- Hand-written SMTP client on std TcpStream with 10-second timeouts. Headers are refused if they contain CR, LF or other control characters, and addresses may not contain spaces or angle brackets. Body lines are dot-stuffed.
+- Email is checked for whitespace and control characters, as well as the old shape rules.
+- Tests: RFC 4231 vectors, sign/tamper/wrong key, key persistence, db invites (tampered, revoked, wrong-key, expired, reused), outbox file, SMTP dialogue against a fake server with dot-stuffing, header injection refused, failed send revokes, accept over HTTP. 60 tests pass, plus the ignored harness.
+- Browser run: 11/11 on loopback. The page shows only "Invitation saved ..." or "Invitation emailed ..."; the harness reads the link from the outbox .eml file.
+- Not done: no TLS on the relay link; no rate limit on accept; a relay may be used only from mesh addresses (operator must set this up). The mesh bind and live presence are still unverified (OPEN_QUESTIONS.md).

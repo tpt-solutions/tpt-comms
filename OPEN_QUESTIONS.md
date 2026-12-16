@@ -45,6 +45,11 @@ Open point carried forward: the TypeScript compiler is Apache-2.0 (see decisions
   verification, and no approved crate does that yet; (2) tpt-identity gets the spec's invite
   endpoints (a change in that repo); (3) keep invites local, with no email and no signatures, as now.
 - Until you choose, invites stay local (option 3).
+- RESOLVED internally (2026-12-16, later the same day, at the person's request "create internal
+  versions of what we do need"): invites are HMAC-SHA256 signed by tpt-comms itself (no new crate),
+  and the link is emailed through TPT_COMMS_SMTP or written to data/outbox. See decisions.md.
+  The external contract is still not met. Open only if tpt-identity or tpt-swarm should later
+  own invites instead.
 
 ## 2026-12-16: where the browser run happens (resolved, see the entry above)
 - The server only binds to a tpt-mesh address (100.64.0.0/10). This machine has none, so the

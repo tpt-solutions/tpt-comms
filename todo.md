@@ -63,4 +63,4 @@ Scope: this project writes only inside tpt-comms. Section 5 changes live in tpt-
   - Depends on: T2, T12, T13
   - Done when: `cargo build --release` succeeds, `cargo deny check` passes, and REPORT.md is written
 
-Status 2026-12-16: T13 and T14 ticked. The browser run passed 9/9 on a loopback harness (browser-run/results.txt, screenshot in browser-run/). It did not use a tpt-mesh bind, which this machine cannot provide, so the mesh bind and live presence remain unverified (OPEN_QUESTIONS.md).
+Status 2026-12-16: T13 and T14 ticked. The browser run passed 11/11 on a loopback harness (browser-run/results.txt, screenshot in browser-run/). Invite email and signatures are built internally (decisions.md, 2026-12-16 entry). It did not use a tpt-mesh bind, which this machine cannot provide, so the mesh bind and live presence remain unverified (OPEN_QUESTIONS.md).
