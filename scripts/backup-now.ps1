@@ -18,8 +18,10 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 $env:TPT_COMMS_DB = $DbPath
 $env:TPT_COMMS_BACKUP_KEEP = "$Keep"
 $log = Join-Path $Dir 'backup.log'
-"$(Get-Date -Format s) backup starting (keep $Keep)" | Add-Content -Path $log
-& $Exe backup-to $Dir 2>&1 | Tee-Object -FilePath $log -Append
+# Log lines are written as UTF-8 so the file reads the same in any editor.
+"$(Get-Date -Format s) backup starting (keep $Keep)" | Out-File -FilePath $log -Append -Encoding utf8
+$output = & $Exe backup-to $Dir 2>&1
+$output | ForEach-Object { "$_" } | Out-File -FilePath $log -Append -Encoding utf8
 $code = $LASTEXITCODE
-"$(Get-Date -Format s) exit $code" | Add-Content -Path $log
+"$(Get-Date -Format s) exit $code" | Out-File -FilePath $log -Append -Encoding utf8
 exit $code
