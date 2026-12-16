@@ -18,6 +18,27 @@ use web_sys::{HtmlInputElement, MessageEvent, WebSocket};
 
 /// How often the browser tells the server it is still here (spec section 4, presence).
 const HEARTBEAT_MS: i32 = 10_000;
+const NODE_KEY: &str = "tpt-node-id";
+
+/// This browser's device ID (the node ID). Random, made once, kept in local storage. The server
+/// keeps only its hash, bound to one user, and the WebSocket and heartbeat need it.
+/// None if the browser has no secure random source, so no weak ID is ever used.
+fn node_id() -> Option<String> {
+    let window = web_sys::window()?;
+    let storage = window.local_storage().ok().flatten();
+    if let Some(id) = storage.as_ref().and_then(|s| s.get_item(NODE_KEY).ok().flatten()) {
+        if id.len() >= 16 {
+            return Some(id);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    window.crypto().ok()?.get_random_values_with_u8_array(&mut bytes).ok()?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(s) = storage {
+        let _ = s.set_item(NODE_KEY, &id);
+    }
+    Some(id)
+}
 
 #[derive(Deserialize, Clone, PartialEq)]
 struct Channel {
@@ -79,7 +100,8 @@ async fn load_workspaces() -> Result<Vec<Workspace>, String> {
 }
 
 async fn dev_login(email: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "email": email });
+    let node = node_id().ok_or("This browser cannot make a device ID.")?;
+    let body = serde_json::json!({ "email": email, "node_id": node });
     let resp = Request::post("/api/dev/login")
         .json(&body)
         .map_err(|e| e.to_string())?
@@ -112,7 +134,8 @@ fn clear_query() {
 
 /// Signs in with an invite link. Err is a message for the status line.
 async fn accept_invite(token: &str) -> Result<(), String> {
-    let body = serde_json::json!({ "token": token });
+    let node = node_id().ok_or("This browser cannot make a device ID.")?;
+    let body = serde_json::json!({ "token": token, "node_id": node });
     let resp = Request::post("/api/invites/accept")
         .json(&body)
         .map_err(|e| e.to_string())?
@@ -122,6 +145,7 @@ async fn accept_invite(token: &str) -> Result<(), String> {
     match resp.status() {
         200 => Ok(()),
         410 => Err("This invite has expired or was already used. Ask for a new one.".into()),
+        403 => Err("This account is already linked to another device. Ask an admin to reset it.".into()),
         _ => Err("This invite link is not valid.".into()),
     }
 }
@@ -177,8 +201,9 @@ async fn run_search(text: &str, channel: &str) -> Result<Vec<HistoryItem>, Strin
 /// Sends a heartbeat every 10 seconds. Before sign-in the server answers 401, which is harmless.
 fn start_heartbeat() {
     let tick = Closure::<dyn FnMut()>::new(|| {
-        spawn_local(async {
-            let _ = Request::post("/api/presence/heartbeat").send().await;
+        let Some(node) = node_id() else { return };
+        spawn_local(async move {
+            let _ = Request::post(&format!("/api/presence/heartbeat?node={node}")).send().await;
         });
     });
     if let Some(window) = web_sys::window() {
@@ -195,7 +220,8 @@ fn start_heartbeat() {
 fn open_socket(messages: RwSignal<Vec<ChatLine>>, status: RwSignal<String>) -> Result<WebSocket, JsValue> {
     let location = web_sys::window().unwrap().location();
     let scheme = if location.protocol()? == "https:" { "wss" } else { "ws" };
-    let ws = WebSocket::new(&format!("{scheme}://{}/ws", location.host()?))?;
+    let node = node_id().ok_or_else(|| JsValue::from_str("This browser cannot make a device ID."))?;
+    let ws = WebSocket::new(&format!("{scheme}://{}/ws?node={node}", location.host()?))?;
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let Some(text) = event.data().as_string() else { return };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { return };

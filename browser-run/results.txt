@@ -1,18 +1,16 @@
-Browser run, 2026-12-16, headless Chrome, server on 127.0.0.1:8080 (harness, not the mesh bind)
+Browser run, 2026-12-17, headless Chrome, server on 127.0.0.1:8080 (harness, fresh database, not the mesh bind)
 PASS sign in shows the channel list
-PASS channel message sent and shown live
+PASS channel message sent and shown live (over the WebSocket, bound to this browser's device ID)
 PASS history shows the message after reload
 PASS file uploaded and listed
 PASS download route refuses a signed-out request (401)
 PASS search finds the message
-PASS invite status shows the link is not on screen (status line: "Invitation saved for <newcomer> on the server")
+PASS invite status shows the link is not on screen (status line only)
 PASS invite email reached the outbox with a link
-PASS invite link signs the newcomer in and clears the token from the address
+PASS invite link signs the newcomer in and clears the token from the address (newcomer's device ID is new)
 PASS screenshot saved
 PASS no JavaScript errors in the page
 11/11 checks passed.
-
-Invite links are read from the outbox folder (OUTBOX_DIR), not from the page.
 
 Not covered: the tpt-mesh bind (the shipped binary refuses 127.0.0.1 by design), and
 presence. The heartbeat route accepts only mesh addresses, so the roster never shows

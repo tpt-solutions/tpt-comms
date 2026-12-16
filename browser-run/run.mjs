@@ -151,6 +151,9 @@ try {
   check('invite status shows the link is not on screen', !statusText.includes('invite='), statusText);
   const link = await latestInviteLink(newcomer);
   check('invite email reached the outbox with a link', link.includes('/?invite='));
+  // The newcomer is on their own device. Clearing local storage drops the admin's device ID,
+  // so the invite binds a new device, as it would on the newcomer's own browser.
+  await evaluate('localStorage.clear()');
   await send('Page.navigate', { url: link });
   await waitFor(`[...document.querySelectorAll('nav button')].some(x => x.textContent.trim() === '#general')`, 'signed in via invite', 20000);
   const url_now = await evaluate('location.search');
