@@ -1,17 +1,23 @@
-//! The tpt-comms web client: sign in, pick a channel, send and receive channel messages.
+//! The tpt-comms web client: sign in, pick a channel, read its history, send and
+//! receive channel messages, see who is online, and share files.
 //!
-//! Talks to the server on the same origin: GET /api/workspaces, POST /api/dev/login,
+//! Talks to the server on the same origin: POST /api/dev/login, GET /api/workspaces,
+//! GET /api/channels/{id}/{messages,members,files}, POST /api/files, GET /api/files/{id},
+//! POST /api/presence/heartbeat, GET /api/search, POST /api/invites, POST /api/invites/accept,
 //! and the /ws WebSocket. Built with Trunk into web/dist.
 
 use gloo_net::http::Request;
 use leptos::mount::mount_to_body;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{MessageEvent, WebSocket};
+use web_sys::{HtmlInputElement, MessageEvent, WebSocket};
+
+/// How often the browser tells the server it is still here (spec section 4, presence).
+const HEARTBEAT_MS: i32 = 10_000;
 
 #[derive(Deserialize, Clone, PartialEq)]
 struct Channel {
@@ -25,6 +31,29 @@ struct Workspace {
     channels: Vec<Channel>,
 }
 
+/// A message as the history route returns it.
+#[derive(Deserialize, Clone, PartialEq)]
+struct HistoryItem {
+    from: String,
+    channel: String,
+    body: String,
+}
+
+#[derive(Deserialize, Clone, PartialEq)]
+struct Member {
+    id: String,
+    email: String,
+    online: bool,
+}
+
+#[derive(Deserialize, Clone, PartialEq)]
+struct SharedFile {
+    id: String,
+    file_name: String,
+    size_bytes: i64,
+    uploader_id: String,
+}
+
 #[derive(Clone, PartialEq)]
 struct ChatLine {
     channel: String,
@@ -35,13 +64,18 @@ struct ChatLine {
 /// The open socket, kept in the reactive arena (WebSocket is not Send).
 type Socket = StoredValue<Option<WebSocket>, LocalStorage>;
 
+/// GET a JSON route on this server. Err carries a short message for the status line.
+async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    let resp = Request::get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<T>().await.map_err(|e| e.to_string())
+}
+
 /// The workspace tree for the signed-in user. Err when there is no valid session.
 async fn load_workspaces() -> Result<Vec<Workspace>, String> {
-    let resp = Request::get("/api/workspaces").send().await.map_err(|e| e.to_string())?;
-    if !resp.ok() {
-        return Err("not signed in".into());
-    }
-    resp.json().await.map_err(|e| e.to_string())
+    get_json("/api/workspaces").await.map_err(|_| "not signed in".to_string())
 }
 
 async fn dev_login(email: &str) -> Result<(), String> {
@@ -57,6 +91,97 @@ async fn dev_login(email: &str) -> Result<(), String> {
     } else {
         Err(format!("sign-in failed (HTTP {})", resp.status()))
     }
+}
+
+/// The invite token in the page address (?invite=...), if there is one.
+fn invite_from_url() -> Option<String> {
+    let search = web_sys::window()?.location().search().ok()?;
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("invite="))
+        .map(|t| t.to_string())
+}
+
+/// Removes the query string from the address bar, so a reload does not try the invite again.
+fn clear_query() {
+    if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some("/"));
+    }
+}
+
+/// Signs in with an invite link. Err is a message for the status line.
+async fn accept_invite(token: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "token": token });
+    let resp = Request::post("/api/invites/accept")
+        .json(&body)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    match resp.status() {
+        200 => Ok(()),
+        410 => Err("This invite has expired or was already used. Ask for a new one.".into()),
+        _ => Err("This invite link is not valid.".into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Issued {
+    path: String,
+}
+
+/// Creates an invite (admins only). Returns the full link to send.
+async fn create_invite(email: &str, role: &str) -> Result<String, String> {
+    let body = serde_json::json!({ "email": email, "role": role });
+    let resp = Request::post("/api/invites")
+        .json(&body)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    match resp.status() {
+        200 | 201 => {}
+        403 => return Err("Only admins can invite people.".into()),
+        _ => return Err("Invite failed. Check the email address.".into()),
+    }
+    let issued: Issued = resp.json().await.map_err(|e| e.to_string())?;
+    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+    Ok(format!("{origin}{}", issued.path))
+}
+
+/// Searches messages in one channel. Empty channel means no channel filter.
+async fn run_search(text: &str, channel: &str) -> Result<Vec<HistoryItem>, String> {
+    let mut params: Vec<(&str, &str)> = vec![("q", text)];
+    if !channel.is_empty() {
+        params.push(("channel", channel));
+    }
+    let resp = Request::get("/api/search")
+        .query(params)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.ok() {
+        return Err(format!("Search failed (HTTP {}).", resp.status()));
+    }
+    resp.json::<Vec<HistoryItem>>().await.map_err(|e| e.to_string())
+}
+
+/// Sends a heartbeat every 10 seconds. Before sign-in the server answers 401, which is harmless.
+fn start_heartbeat() {
+    let tick = Closure::<dyn FnMut()>::new(|| {
+        spawn_local(async {
+            let _ = Request::post("/api/presence/heartbeat").send().await;
+        });
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            HEARTBEAT_MS,
+        );
+    }
+    // The timer lives as long as the page.
+    tick.forget();
 }
 
 /// Opens the WebSocket to this server, using wss:// when the page is https.
@@ -109,6 +234,52 @@ async fn start_session(
     }
 }
 
+/// Everything shown for one channel: its history, its members, and its files.
+#[derive(Clone, Copy)]
+struct ChannelView {
+    messages: RwSignal<Vec<ChatLine>>,
+    roster: RwSignal<Vec<Member>>,
+    files: RwSignal<Vec<SharedFile>>,
+    status: RwSignal<String>,
+}
+
+async fn load_channel(id: String, view: ChannelView) {
+    match get_json::<Vec<HistoryItem>>(&format!("/api/channels/{id}/messages")).await {
+        Ok(list) => view.messages.update(|m| {
+            m.retain(|x| x.channel != id);
+            m.extend(list.into_iter().map(|h| ChatLine {
+                channel: h.channel,
+                from: h.from,
+                body: h.body,
+            }));
+        }),
+        Err(e) => view.status.set(format!("Could not load messages ({e}).")),
+    }
+    if let Ok(list) = get_json::<Vec<Member>>(&format!("/api/channels/{id}/members")).await {
+        view.roster.set(list);
+    }
+    if let Ok(list) = get_json::<Vec<SharedFile>>(&format!("/api/channels/{id}/files")).await {
+        view.files.set(list);
+    }
+}
+
+/// The member's email for a user id, or the id itself when the roster does not list them.
+fn display_name(roster: &[Member], user_id: &str) -> String {
+    roster
+        .iter()
+        .find(|m| m.id == user_id)
+        .map(|m| m.email.clone())
+        .unwrap_or_else(|| user_id.to_string())
+}
+
+fn size_text(bytes: i64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let workspaces = RwSignal::new(Vec::<Workspace>::new());
@@ -118,51 +289,131 @@ fn App() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let messages = RwSignal::new(Vec::<ChatLine>::new());
     let status = RwSignal::new(String::new());
+    let roster = RwSignal::new(Vec::<Member>::new());
+    let files = RwSignal::new(Vec::<SharedFile>::new());
     let socket: Socket = StoredValue::new_local(None);
+    let view = ChannelView { messages, roster, files, status };
+    let search_text = RwSignal::new(String::new());
+    let search_results = RwSignal::new(Vec::<ChatLine>::new());
+    let invite_email = RwSignal::new(String::new());
+    let invite_role = RwSignal::new("member".to_string());
+    let invite_link = RwSignal::new(String::new());
 
-    // Already signed in from an earlier visit?
-    spawn_local(start_session(socket, workspaces, signed_in, messages, status));
+    start_heartbeat();
 
-    let on_login = {
-        let socket = socket;
-        move |_: leptos::ev::MouseEvent| {
-            let address = email.get().trim().to_string();
-            spawn_local(async move {
-                match dev_login(&address).await {
-                    Ok(()) => start_session(socket, workspaces, signed_in, messages, status).await,
-                    Err(e) => status.set(e),
-                }
-            });
+    // Arriving by an invite link: accept it first. Then sign in, from the new session or an old one.
+    let invite = invite_from_url();
+    spawn_local(async move {
+        if let Some(token) = invite {
+            clear_query();
+            if let Err(e) = accept_invite(&token).await {
+                status.set(e);
+            }
+        }
+        start_session(socket, workspaces, signed_in, messages, status).await;
+    });
+
+    let on_login = move |_: leptos::ev::MouseEvent| {
+        let address = email.get().trim().to_string();
+        spawn_local(async move {
+            match dev_login(&address).await {
+                Ok(()) => start_session(socket, workspaces, signed_in, messages, status).await,
+                Err(e) => status.set(e),
+            }
+        });
+    };
+
+    let on_select = move |id: String| {
+        channel.set(id.clone());
+        status.set(String::new());
+        spawn_local(load_channel(id, view));
+    };
+
+    let on_send = move |_: leptos::ev::MouseEvent| {
+        let body = draft.get();
+        if body.trim().is_empty() {
+            return;
+        }
+        let channel_id = channel.get();
+        if channel_id.is_empty() {
+            status.set("Pick a channel first.".into());
+            return;
+        }
+        let payload = serde_json::json!({ "channel": channel_id, "body": body }).to_string();
+        let sent = socket.with_value(|ws| match ws {
+            Some(ws) => ws.send_with_str(&payload).is_ok(),
+            None => false,
+        });
+        if !sent && socket.with_value(|ws| ws.is_none()) {
+            status.set("Not connected.".into());
+            return;
+        }
+        if sent {
+            draft.set(String::new());
+        } else {
+            status.set("Send failed.".into());
         }
     };
 
-    let on_send = {
-        let socket = socket;
-        move |_: leptos::ev::MouseEvent| {
-            let body = draft.get();
-            if body.trim().is_empty() {
-                return;
-            }
-            let channel_id = channel.get();
-            if channel_id.is_empty() {
-                status.set("Pick a channel first.".into());
-                return;
-            }
-            let payload = serde_json::json!({ "channel": channel_id, "body": body }).to_string();
-            let sent = socket.with_value(|ws| match ws {
-                Some(ws) => ws.send_with_str(&payload).is_ok(),
-                None => false,
-            });
-            if !sent && socket.with_value(|ws| ws.is_none()) {
-                status.set("Not connected.".into());
-                return;
-            }
-            if sent {
-                draft.set(String::new());
-            } else {
-                status.set("Send failed.".into());
-            }
+    let on_file = move |ev: leptos::ev::Event| {
+        let input: HtmlInputElement = event_target(&ev);
+        let Some(file) = input.files().and_then(|list| list.get(0)) else { return };
+        let channel_id = channel.get();
+        if channel_id.is_empty() {
+            status.set("Pick a channel first.".into());
+            input.set_value("");
+            return;
         }
+        let name = file.name();
+        status.set(format!("Uploading {name}..."));
+        input.set_value("");
+        spawn_local(async move {
+            let sent = match Request::post("/api/files")
+                .query([("channel", channel_id.as_str()), ("name", name.as_str())])
+                .body(file)
+            {
+                Ok(req) => req.send().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match sent {
+                Ok(resp) if resp.ok() => {
+                    status.set(format!("Uploaded {name}."));
+                    if let Ok(list) = get_json::<Vec<SharedFile>>(&format!("/api/channels/{channel_id}/files")).await {
+                        files.set(list);
+                    }
+                }
+                Ok(resp) => status.set(format!("Upload failed (HTTP {}).", resp.status())),
+                Err(e) => status.set(format!("Upload failed: {e}")),
+            }
+        });
+    };
+
+    let on_search = move |_: leptos::ev::MouseEvent| {
+        let text = search_text.get();
+        if text.trim().is_empty() {
+            return;
+        }
+        let channel_id = channel.get();
+        spawn_local(async move {
+            match run_search(&text, &channel_id).await {
+                Ok(list) => search_results.set(
+                    list.into_iter()
+                        .map(|h| ChatLine { channel: h.channel, from: h.from, body: h.body })
+                        .collect(),
+                ),
+                Err(e) => status.set(e),
+            }
+        });
+    };
+
+    let on_invite = move |_: leptos::ev::MouseEvent| {
+        let (address, role) = (invite_email.get().trim().to_string(), invite_role.get());
+        spawn_local(async move {
+            match create_invite(&address, &role).await {
+                Ok(link) => invite_link.set(format!("Send this link (valid 15 minutes, once): {link}")),
+                Err(e) => status.set(e),
+            }
+        });
     };
 
     view! {
@@ -177,7 +428,7 @@ fn App() -> impl IntoView {
                         prop:value=move || email.get()
                         on:input=move |ev| email.set(event_target_value(&ev))
                     />
-                    <button on:click=on_login.clone()>"Sign in"</button>
+                    <button on:click=on_login>"Sign in"</button>
                 </div>
             </Show>
             <Show when=move || signed_in.get() fallback=|| ()>
@@ -195,7 +446,7 @@ fn App() -> impl IntoView {
                                             let id = c.id.clone();
                                             view! {
                                                 <li>
-                                                    <button on:click=move |_| channel.set(id.clone())>
+                                                    <button on:click=move |_| on_select(id.clone())>
                                                         {format!("#{}", c.name)}
                                                     </button>
                                                 </li>
@@ -209,26 +460,108 @@ fn App() -> impl IntoView {
                                 })
                                 .collect_view()
                         }}
+                        <div class="invite">
+                            <h3>"Invite someone"</h3>
+                            <input
+                                type="email"
+                                placeholder="their email"
+                                prop:value=move || invite_email.get()
+                                on:input=move |ev| invite_email.set(event_target_value(&ev))
+                            />
+                            <select on:change=move |ev| invite_role.set(event_target_value(&ev))>
+                                <option value="member">"member"</option>
+                                <option value="admin">"admin"</option>
+                            </select>
+                            <button on:click=on_invite>"Create link"</button>
+                            <p class="invite-link">{move || invite_link.get()}</p>
+                        </div>
                     </nav>
                     <section>
+                        <aside class="members">
+                            <h3>"Members"</h3>
+                            <ul>
+                                {move || {
+                                    roster
+                                        .get()
+                                        .into_iter()
+                                        .map(|m| {
+                                            let dot = if m.online { "online" } else { "offline" };
+                                            view! { <li class=dot>{m.email}</li> }
+                                        })
+                                        .collect_view()
+                                }}
+                            </ul>
+                        </aside>
                         <ol class="messages">
                             {move || {
                                 let current = channel.get();
+                                let members = roster.get();
                                 messages
                                     .get()
                                     .into_iter()
                                     .filter(|m| m.channel == current)
-                                    .map(|m| view! { <li><b>{m.from}</b>": "{m.body}</li> })
+                                    .map(|m| {
+                                        let who = display_name(&members, &m.from);
+                                        view! { <li><b>{who}</b>": "{m.body}</li> }
+                                    })
                                     .collect_view()
                             }}
                         </ol>
-                        <input
-                            type="text"
-                            placeholder="message"
-                            prop:value=move || draft.get()
-                            on:input=move |ev| draft.set(event_target_value(&ev))
-                        />
-                        <button on:click=on_send.clone()>"Send"</button>
+                        <div class="composer">
+                            <input
+                                type="text"
+                                placeholder="message"
+                                prop:value=move || draft.get()
+                                on:input=move |ev| draft.set(event_target_value(&ev))
+                            />
+                            <button on:click=on_send>"Send"</button>
+                        </div>
+                        <div class="search">
+                            <h3>"Search this channel"</h3>
+                            <input
+                                type="text"
+                                placeholder="words to find"
+                                prop:value=move || search_text.get()
+                                on:input=move |ev| search_text.set(event_target_value(&ev))
+                            />
+                            <button on:click=on_search>"Search"</button>
+                            <ol class="results">
+                                {move || {
+                                    let members = roster.get();
+                                    search_results
+                                        .get()
+                                        .into_iter()
+                                        .map(|m| {
+                                            let who = display_name(&members, &m.from);
+                                            view! { <li><b>{who}</b>": "{m.body}</li> }
+                                        })
+                                        .collect_view()
+                                }}
+                            </ol>
+                        </div>
+                        <div class="files">
+                            <h3>"Files"</h3>
+                            <input type="file" on:change=on_file />
+                            <ul>
+                                {move || {
+                                    let members = roster.get();
+                                    files
+                                        .get()
+                                        .into_iter()
+                                        .map(|f| {
+                                            let uploader = display_name(&members, &f.uploader_id);
+                                            let href = format!("/api/files/{}", f.id);
+                                            view! {
+                                                <li>
+                                                    <a href=href download=f.file_name.clone()>{f.file_name.clone()}</a>
+                                                    {format!(" ({}, from {uploader})", size_text(f.size_bytes))}
+                                                </li>
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </ul>
+                        </div>
                     </section>
                 </div>
             </Show>
