@@ -61,5 +61,5 @@ Open point carried forward: the TypeScript compiler is Apache-2.0 (see decisions
 
 ## 2026-12-17: mesh node check and mesh key binding (resolved internally)
 - Built inside tpt-comms, as asked: each browser has a random device ID, bound to one user by its hash. The WebSocket and heartbeat require it. See decisions.md, 2026-12-17.
-- Still open: the HTTP API is not device-bound yet (cookie and session only). Say if it should be.
+- Closed 2026-12-17: the HTTP API now needs the bound device too (decisions.md, 2026-12-17).
 - Still open: no tpt-mesh node-ID endpoint is used. The mesh address check (bind and heartbeat) is the only mesh-side check.

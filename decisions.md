@@ -256,3 +256,11 @@
 - Consumed invites: an invite is used up once it validates, so a device refused with 403 uses it up too. A malformed device ID is refused before the invite is used.
 - Migration: an existing database gets the users.mesh_node_hash column at start-up (init()). Existing users are unbound until their next accept or sign-in.
 - Tests: 67 pass (7 new: binding rules, hash storage, a second device refused, reset ends sessions, WebSocket refused without or with the wrong device, migration). Browser run 11/11 on a fresh database, with the newcomer's storage cleared before the invite opens.
+
+## 2026-12-17: device check on every HTTP route, hashed sessions, sign-in attempt limit
+- Device check: the HTTP API now needs the bound device ID on every guarded route, not only the WebSocket and heartbeat. The ID comes from `x-tpt-node` or `?node=`. Browser downloads are plain links, so they carry `?node=`. The client adds it to every request.
+- Why the query string is acceptable: the ID is not a secret on its own. It is useless without the session cookie and the bound device. It may appear in URLs. warp does not log query strings.
+- Session tokens are stored as SHA-256 hashes (sessions.id holds the hash). A stolen database no longer gives working cookies. Existing sessions stop working at upgrade. People sign in again.
+- Attempt limit: accept and dev login allow 20 attempts per client address per 15 minutes (sliding window, in memory). Over the limit gets 429. The window resets on restart, which is acceptable for this scale.
+- Tests: 69 pass. New: sessions stored hashed, attempt limit per address, the HTTP API refused without the device, the device required alongside the cookie.
+- Browser run: 11/11 on a fresh database, with the device ID on every request.

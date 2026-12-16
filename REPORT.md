@@ -88,3 +88,10 @@ this machine has none, so the mesh bind and live presence are still unverified.
 - `POST /api/users/{id}/reset-device` (admin) clears the binding and ends the user's sessions.
 - Gap: the HTTP API (history, files, search) is checked by cookie and session only, not the device.
 - Evidence: 67 server tests pass (1 ignored harness). Browser run 11/11 on a fresh database.
+
+## Hardening (2026-12-17)
+- The HTTP API now needs the bound device on every guarded route, not only the WebSocket and heartbeat.
+- Session tokens are stored hashed. Sessions from before this change stop working.
+- Invite accept and dev login are limited to 20 attempts per address per 15 minutes (429 after that).
+- Evidence: 69 server tests pass (1 ignored harness). Browser run 11/11 on a fresh database.
+- Still open: the mesh bind and live presence (need a tpt-mesh address on the test machine).

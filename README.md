@@ -74,7 +74,7 @@ they are used. The outbox is the only delivery path until a relay is set.
   address (through `TPT_COMMS_SMTP`, or to the outbox folder). The admin never sees the link.
   The link works once, within 15 minutes. Opening it creates the account, adds the person to
   #general and signs them in. If the email cannot be sent, no invite is kept.
-- **Devices.** Each browser makes a random device ID and keeps it in local storage. The server
+- **Devices.** Each browser makes a random device ID (sent with every request) and keeps it in local storage. The server
   binds it to one account on the first accept or sign-in. Another browser cannot use that account
   (403 on accept). If a browser's storage is cleared, an admin resets the device with
   `POST /api/users/{id}/reset-device`, and the person accepts a new invite.
@@ -83,7 +83,7 @@ they are used. The outbox is the only delivery path until a relay is set.
 
 ## API
 
-All routes need a session cookie (from sign-in) except `/api/health`.
+All routes need a session cookie (from sign-in) and this browser's device ID, sent as `?node=<id>` or the `x-tpt-node` header, except `/api/health`, the invite accept, and dev login (which binds the device). Sign-in attempts are limited to 20 per address per 15 minutes.
 
 | Method and path | Who | Purpose |
 |---|---|---|
@@ -126,7 +126,7 @@ All routes need a session cookie (from sign-in) except `/api/health`.
 ```powershell
 .\scripts\check.ps1              # web build, tests, release build, licence and advisory audit
 .\scripts\check.ps1 -SkipDeny    # the same, without the audit (for offline work)
-cargo test                       # server tests only (67 tests; 1 ignored browser harness)
+cargo test                       # server tests only (69 tests; 1 ignored browser harness)
 ```
 
 The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.md) and
@@ -141,7 +141,7 @@ The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.
 - The browser run (`browser-run/`) passes on loopback only. The mesh bind is not tested: it needs
   a tpt-mesh address on the test machine (see OPEN_QUESTIONS.md).
 - Presence is from browser heartbeats, sent only from the bound device.
-- Device binding covers the WebSocket and the heartbeat. The HTTP API (history, files, search) is checked by the session cookie and the mesh address only, not the device yet.
+- Session tokens are stored hashed. Sessions from before this change no longer work; people sign in again.
 - Sessions are stored in plain text in the database file. Keep the file private.
 
 Full list: [REPORT.md](REPORT.md).
