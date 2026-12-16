@@ -212,6 +212,9 @@ pub fn routes(db: Db, mailer: Arc<Mailer>, public_url: String) -> warp::filters:
         .and(with_db(db.clone()))
         .map(|remote: Option<SocketAddr>, body: AcceptBody, db: Db| {
             let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
+            if !crate::auth::allow_attempt(&ip, now()) {
+                return status_only(StatusCode::TOO_MANY_REQUESTS);
+            }
             match accept(&db, &body.token, &body.node_id, &ip, now()) {
                 Ok((email, session)) => {
                     let reply = warp::reply::with_header(

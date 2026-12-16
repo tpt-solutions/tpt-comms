@@ -279,8 +279,13 @@ mod tests {
         Arc::new(Mutex::new(conn))
     }
 
+    fn node_of(user: &str) -> String {
+        format!("device-{user}-test-0001")
+    }
+
     fn cookie(db: &Db, user: &str) -> String {
         let token = create_session(&db.lock().unwrap(), user, "100.64.0.7", now()).unwrap();
+        assert!(crate::auth::bind_node(&db.lock().unwrap(), user, &node_of(user)).unwrap());
         format!("tpt_session={token}")
     }
 
@@ -298,7 +303,7 @@ mod tests {
         let res = warp::test::request()
             .method("POST")
             .path("/api/workspaces")
-            .header("cookie", &admin)
+            .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
             .json(&serde_json::json!({ "name": "TPT" }))
             .reply(&app)
             .await;
@@ -308,7 +313,7 @@ mod tests {
         let res = warp::test::request()
             .method("POST")
             .path(&format!("/api/workspaces/{ws}/channels"))
-            .header("cookie", &admin)
+            .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
             .json(&serde_json::json!({ "name": "general" }))
             .reply(&app)
             .await;
@@ -318,7 +323,7 @@ mod tests {
         let res = warp::test::request()
             .method("GET")
             .path("/api/workspaces")
-            .header("cookie", &admin)
+            .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
             .reply(&app)
             .await;
         assert_eq!(res.status(), 200);
@@ -339,7 +344,7 @@ mod tests {
             warp::test::request()
                 .method("POST")
                 .path("/api/workspaces")
-                .header("cookie", &admin)
+                .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
                 .json(&serde_json::json!({ "name": "TPT" }))
                 .reply(&app)
                 .await
@@ -349,7 +354,7 @@ mod tests {
             warp::test::request()
                 .method("POST")
                 .path(&format!("/api/workspaces/{ws}/channels"))
-                .header("cookie", &admin)
+                .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
                 .json(&serde_json::json!({ "name": "general" }))
                 .reply(&app)
                 .await
@@ -360,14 +365,14 @@ mod tests {
         let res = warp::test::request()
             .method("GET")
             .path(&format!("/api/channels/{ch}"))
-            .header("cookie", &member)
+            .header("cookie", &member).header("x-tpt-node", node_of("member1"))
             .reply(&app)
             .await;
         assert_eq!(res.status(), 403);
         let res = warp::test::request()
             .method("GET")
             .path("/api/workspaces")
-            .header("cookie", &member)
+            .header("cookie", &member).header("x-tpt-node", node_of("member1"))
             .reply(&app)
             .await;
         assert_eq!(res.body(), "[]");
@@ -376,7 +381,7 @@ mod tests {
         let res = warp::test::request()
             .method("POST")
             .path(&format!("/api/channels/{ch}/members"))
-            .header("cookie", &member)
+            .header("cookie", &member).header("x-tpt-node", node_of("member1"))
             .json(&serde_json::json!({ "user_id": "outsider" }))
             .reply(&app)
             .await;
@@ -386,7 +391,7 @@ mod tests {
         let res = warp::test::request()
             .method("POST")
             .path(&format!("/api/channels/{ch}/members"))
-            .header("cookie", &admin)
+            .header("cookie", &admin).header("x-tpt-node", node_of("admin1"))
             .json(&serde_json::json!({ "user_id": "member1" }))
             .reply(&app)
             .await;
@@ -394,7 +399,7 @@ mod tests {
         let res = warp::test::request()
             .method("GET")
             .path(&format!("/api/channels/{ch}"))
-            .header("cookie", &member)
+            .header("cookie", &member).header("x-tpt-node", node_of("member1"))
             .reply(&app)
             .await;
         assert_eq!(res.status(), 200);

@@ -36,7 +36,7 @@ pub fn create_session(conn: &Connection, user_id: &str, mesh_ip: &str, now: i64)
     let token = new_token();
     conn.execute(
         "INSERT INTO sessions (id, user_id, mesh_ip, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![token, user_id, mesh_ip, now, now + SESSION_LIFETIME_SECS],
+        params![token_hash(&token), user_id, mesh_ip, now, now + SESSION_LIFETIME_SECS],
     )?;
     Ok(token)
 }
@@ -55,7 +55,7 @@ pub fn cookie_reply(token: &str) -> impl Reply {
 pub fn session_for_token(conn: &Connection, token: &str, now: i64) -> Result<Option<(String, String)>> {
     conn.query_row(
         "SELECT user_id, mesh_ip FROM sessions WHERE id = ?1 AND expires_at > ?2",
-        params![token, now],
+        params![token_hash(token), now],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
@@ -78,8 +78,30 @@ pub fn require_session_with_ip(db: Db) -> impl Filter<Extract = ((String, String
 }
 
 /// Extracts the user id from the session cookie. Rejects with Unauthorized otherwise.
+/// Every guarded HTTP route needs the session cookie and the bound device (?node= or x-tpt-node).
 pub fn require_session(db: Db) -> impl Filter<Extract = (String,), Error = Rejection> + Clone {
-    require_session_with_ip(db).map(|(user, _ip): (String, String)| user)
+    require_bound_session_with_ip(db).map(|(user, _ip): (String, String)| user)
+}
+
+/// Failed sign-in attempts are counted per client address in a sliding window.
+/// Accept and dev login refuse further tries once the limit is reached.
+const ATTEMPT_LIMIT: usize = 20;
+const ATTEMPT_WINDOW_SECS: i64 = 15 * 60;
+
+static ATTEMPTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<i64>>>> =
+    std::sync::OnceLock::new();
+
+/// Records an attempt from `key` (a client address). False when the key is over the limit.
+pub fn allow_attempt(key: &str, now: i64) -> bool {
+    let map = ATTEMPTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = map.lock().unwrap();
+    let hits = map.entry(key.to_string()).or_default();
+    hits.retain(|t| now - *t < ATTEMPT_WINDOW_SECS);
+    if hits.len() >= ATTEMPT_LIMIT {
+        return false;
+    }
+    hits.push(now);
+    true
 }
 
 /// Device binding: the internal version of the mesh node check (spec 5A) and the mesh key
@@ -118,12 +140,16 @@ pub fn node_matches(conn: &Connection, user_id: &str, node_id: &str) -> Result<b
     Ok(current.flatten() == Some(token_hash(node_id)))
 }
 
-/// Reads ?node=... from the query string. Missing means None. Never rejects.
-fn node_query() -> impl Filter<Extract = (Option<String>,), Error = Infallible> + Clone {
-    warp::query::<std::collections::HashMap<String, String>>()
+/// Reads the device ID: the x-tpt-node header, or ?node=... in the query string (browser
+/// downloads cannot set headers). Missing means None. Never rejects.
+fn node_query() -> impl Filter<Extract = (Option<String>,), Error = Rejection> + Clone {
+    let from_query = warp::query::<std::collections::HashMap<String, String>>()
         .map(|q: std::collections::HashMap<String, String>| q.get("node").cloned())
         .or(warp::any().map(|| None::<String>))
-        .unify()
+        .unify();
+    warp::header::optional::<String>("x-tpt-node")
+        .and(from_query)
+        .map(|header: Option<String>, query: Option<String>| header.or(query))
 }
 
 /// Like require_session_with_ip, and also needs the bound device's node ID in ?node=.
@@ -194,6 +220,7 @@ mod tests {
     async fn valid_session_gets_http_only_cookie_and_is_accepted() {
         let db = setup();
         let token = create_session(&db.lock().unwrap(), "u1", "100.64.0.7", now()).unwrap();
+        assert!(bind_node(&db.lock().unwrap(), "u1", "device-auth-test-0001").unwrap());
 
         // The cookie reply carries the HttpOnly Set-Cookie header.
         let login = {
@@ -204,9 +231,17 @@ mod tests {
         let set_cookie = reply.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
         assert!(set_cookie.contains("HttpOnly"), "set-cookie was {set_cookie}");
 
-        // A request that presents that cookie gets through.
+        // The cookie alone is not enough: the device must be bound and sent.
         let res = warp::test::request()
             .header("cookie", format!("tpt_session={token}"))
+            .reply(&app(db.clone()))
+            .await;
+        assert_eq!(res.status(), 401);
+
+        // A request that presents that cookie and the bound device gets through.
+        let res = warp::test::request()
+            .header("cookie", format!("tpt_session={token}"))
+            .header("x-tpt-node", "device-auth-test-0001")
             .reply(&app(db))
             .await;
         assert_eq!(res.status(), 200);
@@ -288,5 +323,30 @@ mod node_tests {
             .unwrap();
         assert_eq!(stored.len(), 64);
         assert!(!stored.contains(dev));
+    }
+
+    #[test]
+    fn session_tokens_are_stored_hashed() {
+        let conn = conn_with_users();
+        let token = create_session(&conn, "u1", "100.64.0.7", 1_800_000_000).unwrap();
+        let raw: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![token], |r| r.get(0))
+            .unwrap();
+        let hashed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions WHERE id = ?1", params![token_hash(&token)], |r| r.get(0))
+            .unwrap();
+        assert_eq!((raw, hashed), (0, 1));
+        assert!(session_for_token(&conn, &token, 1_800_000_001).unwrap().is_some());
+    }
+
+    #[test]
+    fn sign_in_attempts_are_limited_per_address() {
+        let key = "198.51.100.77-limit-test";
+        for _ in 0..ATTEMPT_LIMIT {
+            assert!(allow_attempt(key, 1_800_000_000));
+        }
+        assert!(!allow_attempt(key, 1_800_000_000), "the 21st attempt in the window is refused");
+        assert!(allow_attempt("198.51.100.78-limit-test", 1_800_000_000), "other addresses are not affected");
+        assert!(allow_attempt(key, 1_800_000_000 + ATTEMPT_WINDOW_SECS), "the window slides");
     }
 }

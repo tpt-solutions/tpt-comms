@@ -415,6 +415,7 @@ mod tests {
         )
         .unwrap();
         let alice_token = create_session(&conn, "alice", "100.64.0.7", now()).unwrap();
+        assert!(crate::auth::bind_node(&conn, "alice", "device-alice-test-0001").unwrap());
         (Arc::new(Mutex::new(conn)), alice_token)
     }
 
@@ -503,6 +504,7 @@ mod tests {
             .method("POST")
             .path("/api/files?channel=c1&name=hello.txt")
             .header("cookie", &cookie)
+            .header("x-tpt-node", "device-alice-test-0001")
             .body("hello file")
             .reply(&routes)
             .await;
@@ -516,6 +518,7 @@ mod tests {
         let r = warp::test::request()
             .path(&format!("/api/files/{id}"))
             .header("cookie", &cookie)
+            .header("x-tpt-node", "device-alice-test-0001")
             .reply(&routes)
             .await;
         assert_eq!(r.status(), 200);
@@ -527,6 +530,7 @@ mod tests {
         let r = warp::test::request()
             .path("/api/channels/c1/files")
             .header("cookie", &cookie)
+            .header("x-tpt-node", "device-alice-test-0001")
             .reply(&routes)
             .await;
         assert_eq!(r.status(), 200);
@@ -534,11 +538,13 @@ mod tests {
 
         // A non-member session (carol) gets 403 on the channel and on the file.
         let carol = create_session(&db.lock().unwrap(), "carol", "100.64.0.9", now()).unwrap();
+        assert!(crate::auth::bind_node(&db.lock().unwrap(), "carol", "device-carol-test-0001").unwrap());
         let carol_cookie = format!("tpt_session={carol}");
         let r = warp::test::request()
             .method("POST")
             .path("/api/files?channel=c1&name=x.txt")
             .header("cookie", &carol_cookie)
+            .header("x-tpt-node", "device-carol-test-0001")
             .body("x")
             .reply(&routes)
             .await;
@@ -546,6 +552,7 @@ mod tests {
         let r = warp::test::request()
             .path(&format!("/api/files/{id}"))
             .header("cookie", &carol_cookie)
+            .header("x-tpt-node", "device-carol-test-0001")
             .reply(&routes)
             .await;
         assert_eq!(r.status(), 403);
@@ -560,6 +567,7 @@ mod tests {
             .method("POST")
             .path("/api/files?channel=c1&name=big.bin")
             .header("cookie", &cookie)
+            .header("x-tpt-node", "device-alice-test-0001")
             .body(too_big)
             .reply(&routes)
             .await;

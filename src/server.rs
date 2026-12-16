@@ -44,6 +44,10 @@ fn dev_login_route(db: Db, enabled: bool) -> BoxedFilter<(Response,)> {
             if !enabled {
                 return StatusCode::NOT_FOUND.into_response();
             }
+            let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
+            if !crate::auth::allow_attempt(&ip, now()) {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
             let conn = db.lock().unwrap();
             let user: Option<String> = match conn
                 .query_row("SELECT id FROM users WHERE email = ?1", params![body.email], |r| r.get(0))
@@ -63,7 +67,6 @@ fn dev_login_route(db: Db, enabled: bool) -> BoxedFilter<(Response,)> {
                 Ok(false) => return StatusCode::FORBIDDEN.into_response(),
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             }
-            let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
             match create_session(&conn, &user_id, &ip, now()) {
                 Ok(token) => cookie_reply(&token).into_response(),
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -229,6 +232,7 @@ mod tests {
         let r = warp::test::request()
             .path("/api/workspaces")
             .header("cookie", cookie)
+            .header("x-tpt-node", "device-test-0000000000")
             .reply(&on)
             .await;
         assert_eq!(r.status(), 200);
