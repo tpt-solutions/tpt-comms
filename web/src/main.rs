@@ -127,11 +127,12 @@ async fn accept_invite(token: &str) -> Result<(), String> {
 }
 
 #[derive(Deserialize)]
-struct Issued {
-    path: String,
+struct Sent {
+    sent_to: String,
+    delivery: String,
 }
 
-/// Creates an invite (admins only). Returns the full link to send.
+/// Creates an invite (admins only). The server emails the link. Returns a status line for the admin.
 async fn create_invite(email: &str, role: &str) -> Result<String, String> {
     let body = serde_json::json!({ "email": email, "role": role });
     let resp = Request::post("/api/invites")
@@ -143,11 +144,17 @@ async fn create_invite(email: &str, role: &str) -> Result<String, String> {
     match resp.status() {
         200 | 201 => {}
         403 => return Err("Only admins can invite people.".into()),
+        503 => return Err("The invitation email could not be sent. Nothing was created. Try again later.".into()),
         _ => return Err("Invite failed. Check the email address.".into()),
     }
-    let issued: Issued = resp.json().await.map_err(|e| e.to_string())?;
-    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
-    Ok(format!("{origin}{}", issued.path))
+    let sent: Sent = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(match sent.delivery.as_str() {
+        "smtp" => format!("Invitation emailed to {}. The link works once, for 15 minutes.", sent.sent_to),
+        _ => format!(
+            "Invitation saved for {} on the server (no mail server is configured, so it is in the outbox folder).",
+            sent.sent_to
+        ),
+    })
 }
 
 /// Searches messages in one channel. Empty channel means no channel filter.
@@ -410,7 +417,7 @@ fn App() -> impl IntoView {
         let (address, role) = (invite_email.get().trim().to_string(), invite_role.get());
         spawn_local(async move {
             match create_invite(&address, &role).await {
-                Ok(link) => invite_link.set(format!("Send this link (valid 15 minutes, once): {link}")),
+                Ok(message) => invite_link.set(message),
                 Err(e) => status.set(e),
             }
         });

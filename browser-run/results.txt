@@ -5,10 +5,14 @@ PASS history shows the message after reload
 PASS file uploaded and listed
 PASS download route refuses a signed-out request (401)
 PASS search finds the message
+PASS invite status shows the link is not on screen (status line: "Invitation saved for <newcomer> on the server")
+PASS invite email reached the outbox with a link
 PASS invite link signs the newcomer in and clears the token from the address
 PASS screenshot saved
 PASS no JavaScript errors in the page
-9/9 checks passed.
+11/11 checks passed.
+
+Invite links are read from the outbox folder (OUTBOX_DIR), not from the page.
 
 Not covered: the tpt-mesh bind (the shipped binary refuses 127.0.0.1 by design), and
 presence. The heartbeat route accepts only mesh addresses, so the roster never shows

@@ -1,9 +1,9 @@
 // Browser run for tpt-comms (T13). Drives headless Chrome over the DevTools protocol.
 // Needs the harness server first:
 //   TPT_COMMS_HARNESS_DB=<file> cargo test serve_for_browser_run -- --ignored --nocapture
-// then: node browser-run/run.mjs   (Windows Chrome at the path below)
+// then: OUTBOX_DIR=<harness folder>/outbox node browser-run/run.mjs   (Windows Chrome at the path below)
 import { spawn } from 'node:child_process';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,25 @@ import { join } from 'node:path';
 const SCRATCH = process.env.OUT_DIR || dirname(fileURLToPath(import.meta.url));
 writeFileSync(`${SCRATCH}/upload-test.txt`, 'hello from the browser run\n');
 const BASE = 'http://127.0.0.1:8080';
+// The server's outbox folder: <harness db folder>/outbox. Required, because the invite link is read from it.
+const OUTBOX = process.env.OUTBOX_DIR;
+if (!OUTBOX) throw new Error('set OUTBOX_DIR to the harness outbox folder (the outbox folder next to the harness database)');
+
+/// Waits for the invite email to `address` to appear in the outbox, and returns the link in it.
+async function latestInviteLink(address) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    for (const name of readdirSync(OUTBOX).filter(n => n.endsWith('.eml')).sort().reverse()) {
+      const text = readFileSync(join(OUTBOX, name), 'utf8');
+      if (text.includes(`To: ${address}\r\n`)) {
+        const m = text.match(/http[^\s]+invite=[^\s]+/);
+        if (m) return m[0];
+      }
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  throw new Error(`no invite email for ${address} in ${OUTBOX}`);
+}
 const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const PORT = 9333;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -121,13 +140,17 @@ try {
   await waitFor(`[...document.querySelectorAll('ol.results li')].some(x => x.textContent.includes(${JSON.stringify(msg)}))`, 'search result', 20000);
   check('search finds the message', true);
 
-  // 6. Admin creates an invite; a new person opens the link and is signed in.
+  // 6. Admin invites a new person. The page shows a status line, never the link. The link is read
+  // from the outbox folder (the server writes each invite email there when no relay is set).
+  // The newcomer opens the link from that email and is signed in.
   const newcomer = 'newcomer' + Date.now() + '@tpt.local';
   await typeInto('.invite input[type=email]', newcomer);
   await clickButton('Create link');
-  await waitFor(`document.querySelector('p.invite-link') && document.querySelector('p.invite-link').textContent.includes('invite=')`, 'invite link', 15000);
-  const linkText = await evaluate(`document.querySelector('p.invite-link').textContent`);
-  const link = linkText.match(/http\S+/)[0];
+  await waitFor(`document.querySelector('p.invite-link') && /Invitation (emailed|saved)/.test(document.querySelector('p.invite-link').textContent)`, 'invite status line', 15000);
+  const statusText = await evaluate(`document.querySelector('p.invite-link').textContent`);
+  check('invite status shows the link is not on screen', !statusText.includes('invite='), statusText);
+  const link = await latestInviteLink(newcomer);
+  check('invite email reached the outbox with a link', link.includes('/?invite='));
   await send('Page.navigate', { url: link });
   await waitFor(`[...document.querySelectorAll('nav button')].some(x => x.textContent.trim() === '#general')`, 'signed in via invite', 20000);
   const url_now = await evaluate('location.search');
