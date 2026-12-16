@@ -222,6 +222,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&web);
     }
 
+    /// Browser-run harness for T13. Not part of `cargo test`. It serves the real app on
+    /// 127.0.0.1 (the shipped binary only binds to mesh addresses, so it cannot be used here).
+    /// The web client is the one in web/dist. Run it with:
+    ///   TPT_COMMS_HARNESS_DB=<file> TPT_COMMS_HARNESS_PORT=8080 cargo test serve_for_browser_run -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn serve_for_browser_run() {
+        let db_path = std::env::var("TPT_COMMS_HARNESS_DB").expect("set TPT_COMMS_HARNESS_DB");
+        let port: u16 = std::env::var("TPT_COMMS_HARNESS_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8080);
+        let db_file = std::path::Path::new(&db_path);
+        let conn = db::open(db_file).unwrap();
+        seed(&conn, "alice@tpt.local").unwrap();
+        let files_root = db_file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let routes = app(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(Hub::new()),
+            Arc::new(Presence::new()),
+            PathBuf::from("web/dist"),
+            files_root,
+            true,
+        );
+        println!("serving on http://127.0.0.1:{port}");
+        warp::serve(routes).run(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+    }
+
     #[test]
     fn seed_creates_admin_and_general_channel_once() {
         let conn = Connection::open_in_memory().unwrap();
