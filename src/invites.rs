@@ -10,7 +10,7 @@
 //! 410 expired or already used, 503 the email could not be sent (the invite is revoked).
 
 use crate::api::is_admin;
-use crate::auth::create_session;
+use crate::auth::{bind_node, create_session, valid_node_id};
 use crate::auth::{now, require_session, session_cookie};
 use crate::db::Db;
 use crate::invite::{issue_token, revoke_token, DbIdentity, IdentityClient, InviteError, INVITE_LIFETIME_SECS};
@@ -34,6 +34,7 @@ struct IssueBody {
 #[derive(Deserialize)]
 struct AcceptBody {
     token: String,
+    node_id: String,
 }
 
 /// What the admin sees after an invite is sent. No token, no link.
@@ -114,7 +115,29 @@ pub fn issue_and_send(
 }
 
 /// Accepts an invite. Returns the user's email and the new session token.
-pub fn accept(db: &Db, token: &str, mesh_ip: &str, now: i64) -> Result<(String, String), StatusCode> {
+/// Admin resets a user's device, for example after a browser's storage was cleared. Ends their
+/// sessions, so they must accept a new invite on the new device. Admins only.
+pub fn reset_device(conn: &Connection, actor: &str, user_id: &str) -> Result<(), StatusCode> {
+    if !is_admin(conn, actor)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let changed = conn
+        .execute("UPDATE users SET mesh_node_hash = NULL WHERE id = ?1", params![user_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed != 1 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(())
+}
+
+/// Accepts an invite on this device. Returns the user's email and the new session token.
+/// The invite is used up once it validates, even if the device is then refused (403).
+pub fn accept(db: &Db, token: &str, node_id: &str, mesh_ip: &str, now: i64) -> Result<(String, String), StatusCode> {
+    if !valid_node_id(node_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let invite = DbIdentity { db: db.clone() }.validate(token, now).map_err(|e| match e {
         InviteError::Tampered => StatusCode::UNAUTHORIZED,
         InviteError::Expired | InviteError::Reused => StatusCode::GONE,
@@ -136,6 +159,10 @@ pub fn accept(db: &Db, token: &str, mesh_ip: &str, now: i64) -> Result<(String, 
             id
         }
     };
+    let bound = bind_node(&conn, &user_id, node_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !bound {
+        return Err(StatusCode::FORBIDDEN);
+    }
     conn.execute(
         "INSERT OR IGNORE INTO memberships (user_id, channel_id)
          SELECT ?1, id FROM channels WHERE name = 'general'",
@@ -182,10 +209,10 @@ pub fn routes(db: Db, mailer: Arc<Mailer>, public_url: String) -> warp::filters:
         .and(warp::path!("api" / "invites" / "accept"))
         .and(warp::addr::remote())
         .and(warp::body::json::<AcceptBody>())
-        .and(with_db(db))
+        .and(with_db(db.clone()))
         .map(|remote: Option<SocketAddr>, body: AcceptBody, db: Db| {
             let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
-            match accept(&db, &body.token, &ip, now()) {
+            match accept(&db, &body.token, &body.node_id, &ip, now()) {
                 Ok((email, session)) => {
                     let reply = warp::reply::with_header(
                         json_with(StatusCode::OK, &Accepted { email }),
@@ -199,7 +226,26 @@ pub fn routes(db: Db, mailer: Arc<Mailer>, public_url: String) -> warp::filters:
         })
         .boxed();
 
-    issue_route.or(accept_route).unify().boxed()
+    let reset_route = warp::post()
+        .and(warp::path!("api" / "users" / String / "reset-device"))
+        .and(require_session(db.clone()))
+        .and(with_db(db.clone()))
+        .map(|target: String, actor: String, db: Db| {
+            let conn = db.lock().unwrap();
+            match reset_device(&conn, &actor, &target) {
+                Ok(()) => status_only(StatusCode::NO_CONTENT),
+                Err(code) => status_only(code),
+            }
+        })
+        .boxed();
+
+    issue_route
+        .or(accept_route)
+        .unify()
+        .boxed()
+        .or(reset_route)
+        .unify()
+        .boxed()
 }
 
 #[cfg(test)]
@@ -211,6 +257,8 @@ mod tests {
     use std::sync::Mutex;
 
     const T0: i64 = 1_800_000_000;
+    const NODE_A: &str = "device-aaaaaaaaaaaaaaaa";
+    const NODE_B: &str = "device-bbbbbbbbbbbbbbbb";
 
     fn setup() -> Db {
         let conn = Connection::open_in_memory().unwrap();
@@ -261,7 +309,7 @@ mod tests {
         let admin = admin_id(&db);
         let token = issue(&db.lock().unwrap(), &admin, "new@tpt.local", "member", T0).unwrap();
 
-        let (email, session) = accept(&db, &token, "100.64.0.20", T0 + 60).unwrap();
+        let (email, session) = accept(&db, &token, NODE_A, "100.64.0.20", T0 + 60).unwrap();
         assert_eq!(email, "new@tpt.local");
         let conn = db.lock().unwrap();
         let (user_id, role): (String, String) = conn
@@ -281,7 +329,7 @@ mod tests {
         drop(conn);
 
         // The same link cannot be used again.
-        assert_eq!(accept(&db, &token, "100.64.0.20", T0 + 62), Err(StatusCode::GONE));
+        assert_eq!(accept(&db, &token, NODE_A, "100.64.0.20", T0 + 62), Err(StatusCode::GONE));
     }
 
     #[test]
@@ -308,7 +356,7 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         let link = text.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:8080/?invite=")).unwrap();
         let token = link.split_once("?invite=").unwrap().1;
-        let (email, _) = accept(&db, token, "100.64.0.30", T0 + 1).unwrap();
+        let (email, _) = accept(&db, token, NODE_A, "100.64.0.30", T0 + 1).unwrap();
         assert_eq!(email, "new@tpt.local");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -341,7 +389,7 @@ mod tests {
         let r = warp::test::request()
             .method("POST")
             .path("/api/invites/accept")
-            .json(&serde_json::json!({ "token": token }))
+            .json(&serde_json::json!({ "token": token, "node_id": NODE_A }))
             .reply(&routes)
             .await;
         assert_eq!(r.status(), 200);
@@ -354,7 +402,56 @@ mod tests {
         let db = setup();
         let admin = admin_id(&db);
         let token = issue(&db.lock().unwrap(), &admin, "late@tpt.local", "member", T0).unwrap();
-        assert_eq!(accept(&db, &token, "100.64.0.21", T0 + 901), Err(StatusCode::GONE));
-        assert_eq!(accept(&db, "made-up", "100.64.0.21", T0), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(accept(&db, &token, NODE_A, "100.64.0.21", T0 + 901), Err(StatusCode::GONE));
+        assert_eq!(accept(&db, "made-up", NODE_A, "100.64.0.21", T0), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn a_second_device_is_refused_and_a_bad_device_id_keeps_the_invite() {
+        let db = setup();
+        let admin = admin_id(&db);
+        let first = issue(&db.lock().unwrap(), &admin, "dev@tpt.local", "member", T0).unwrap();
+        // A malformed device ID is refused before the invite is used, so the invite still works.
+        assert_eq!(accept(&db, &first, "short", "100.64.0.40", T0), Err(StatusCode::BAD_REQUEST));
+        accept(&db, &first, NODE_A, "100.64.0.40", T0).unwrap();
+
+        // A second invite for the same person on another device is refused.
+        let second = issue(&db.lock().unwrap(), &admin, "dev@tpt.local", "member", T0).unwrap();
+        assert_eq!(accept(&db, &second, NODE_B, "100.64.0.41", T0), Err(StatusCode::FORBIDDEN));
+        // The first device still signs in: a new invite on NODE_A is accepted.
+        let third = issue(&db.lock().unwrap(), &admin, "dev@tpt.local", "member", T0).unwrap();
+        assert!(accept(&db, &third, NODE_A, "100.64.0.42", T0).is_ok());
+    }
+
+    #[test]
+    fn a_device_already_used_by_someone_else_is_refused_for_a_new_person() {
+        let db = setup();
+        let admin = admin_id(&db);
+        let first = issue(&db.lock().unwrap(), &admin, "one@tpt.local", "member", T0).unwrap();
+        accept(&db, &first, NODE_A, "100.64.0.43", T0).unwrap();
+        let second = issue(&db.lock().unwrap(), &admin, "two@tpt.local", "member", T0).unwrap();
+        assert_eq!(accept(&db, &second, NODE_A, "100.64.0.44", T0), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn admin_reset_frees_the_device_and_ends_sessions() {
+        let db = setup();
+        let admin = admin_id(&db);
+        let token = issue(&db.lock().unwrap(), &admin, "lost@tpt.local", "member", T0).unwrap();
+        let (_, session) = accept(&db, &token, NODE_A, "100.64.0.45", T0).unwrap();
+        let user_id: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT id FROM users WHERE email = 'lost@tpt.local'", [], |r| r.get(0))
+            .unwrap();
+
+        // Only an admin can reset.
+        assert_eq!(reset_device(&db.lock().unwrap(), &user_id, &user_id), Err(StatusCode::FORBIDDEN));
+        assert_eq!(reset_device(&db.lock().unwrap(), &admin, "nobody"), Err(StatusCode::NOT_FOUND));
+        reset_device(&db.lock().unwrap(), &admin, &user_id).unwrap();
+
+        let conn = db.lock().unwrap();
+        assert_eq!(session_for_token(&conn, &session, T0 + 1).unwrap(), None);
+        assert!(crate::auth::bind_node(&conn, &user_id, NODE_B).unwrap());
     }
 }

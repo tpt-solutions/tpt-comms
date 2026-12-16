@@ -82,6 +82,68 @@ pub fn require_session(db: Db) -> impl Filter<Extract = (String,), Error = Rejec
     require_session_with_ip(db).map(|(user, _ip): (String, String)| user)
 }
 
+/// Device binding: the internal version of the mesh node check (spec 5A) and the mesh key
+/// binding (spec 5B). Each browser keeps a random node ID in local storage. The server keeps
+/// only its SHA-256, on one user. A user has one device, and a device belongs to one user.
+/// The WebSocket and the heartbeat need the session cookie AND the bound node ID (?node=...).
+pub fn valid_node_id(id: &str) -> bool {
+    (16..=128).contains(&id.len()) && id.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Binds this device to the user. Returns Ok(false) if the user has a different device, or the
+/// device already belongs to another user. Binding the same device again is fine.
+pub fn bind_node(conn: &Connection, user_id: &str, node_id: &str) -> Result<bool> {
+    let hash = token_hash(node_id);
+    let current: Option<String> =
+        conn.query_row("SELECT mesh_node_hash FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
+    match current {
+        Some(existing) => Ok(existing == hash),
+        None => match conn.execute(
+            "UPDATE users SET mesh_node_hash = ?1 WHERE id = ?2 AND mesh_node_hash IS NULL",
+            params![hash, user_id],
+        ) {
+            Ok(n) => Ok(n == 1),
+            // The unique index refuses a device that is already bound to another user.
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => Ok(false),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// True when this device is the one bound to the user.
+pub fn node_matches(conn: &Connection, user_id: &str, node_id: &str) -> Result<bool> {
+    let current: Option<Option<String>> = conn
+        .query_row("SELECT mesh_node_hash FROM users WHERE id = ?1", params![user_id], |r| r.get(0))
+        .optional()?;
+    Ok(current.flatten() == Some(token_hash(node_id)))
+}
+
+/// Reads ?node=... from the query string. Missing means None. Never rejects.
+fn node_query() -> impl Filter<Extract = (Option<String>,), Error = Infallible> + Clone {
+    warp::query::<std::collections::HashMap<String, String>>()
+        .map(|q: std::collections::HashMap<String, String>| q.get("node").cloned())
+        .or(warp::any().map(|| None::<String>))
+        .unify()
+}
+
+/// Like require_session_with_ip, and also needs the bound device's node ID in ?node=.
+/// Rejects with Unauthorized if the node is missing or is not the one bound to the user.
+pub fn require_bound_session_with_ip(db: Db) -> impl Filter<Extract = ((String, String),), Error = Rejection> + Clone {
+    require_session_with_ip(db.clone()).and(node_query()).and_then(
+        move |(user, ip): (String, String), node: Option<String>| {
+            let db = db.clone();
+            async move {
+                let node = node.ok_or_else(|| warp::reject::custom(Unauthorized))?;
+                let conn = db.lock().unwrap();
+                match node_matches(&conn, &user, &node) {
+                    Ok(true) => Ok((user, ip)),
+                    _ => Err(warp::reject::custom(Unauthorized)),
+                }
+            }
+        },
+    )
+}
+
 /// Turns Unauthorized into 401, an oversized body into 413, a missing route into 404,
 /// and anything else from a malformed request into 400.
 pub async fn handle_rejection(err: Rejection) -> std::result::Result<impl Reply, Infallible> {
@@ -174,5 +236,57 @@ mod tests {
             .reply(&app(db))
             .await;
         assert_eq!(res.status(), 401);
+    }
+}
+
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+
+    fn conn_with_users() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, role, created_at) VALUES
+             ('u1', 'one@tpt.local', 'member', 'x'), ('u2', 'two@tpt.local', 'member', 'x');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn device_ids_must_be_long_enough_and_printable() {
+        assert!(valid_node_id("0123456789abcdef"));
+        assert!(!valid_node_id("short"));
+        assert!(!valid_node_id("0123456789abcdef with a space"));
+        assert!(!valid_node_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn a_user_has_one_device_and_a_device_has_one_user() {
+        let conn = conn_with_users();
+        let dev_a = "device-aaaaaaaaaaaaaaaa";
+        let dev_b = "device-bbbbbbbbbbbbbbbb";
+
+        assert!(bind_node(&conn, "u1", dev_a).unwrap());
+        assert!(bind_node(&conn, "u1", dev_a).unwrap(), "the same device binds again");
+        assert!(!bind_node(&conn, "u1", dev_b).unwrap(), "u1 already has a device");
+        assert!(!bind_node(&conn, "u2", dev_a).unwrap(), "dev_a already belongs to u1");
+
+        assert!(node_matches(&conn, "u1", dev_a).unwrap());
+        assert!(!node_matches(&conn, "u1", dev_b).unwrap());
+        assert!(!node_matches(&conn, "u2", dev_a).unwrap(), "an unbound user matches nothing");
+    }
+
+    #[test]
+    fn the_stored_value_is_a_hash_not_the_device_id() {
+        let conn = conn_with_users();
+        let dev = "device-cccccccccccccccc";
+        bind_node(&conn, "u1", dev).unwrap();
+        let stored: String = conn
+            .query_row("SELECT mesh_node_hash FROM users WHERE id = 'u1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored.len(), 64);
+        assert!(!stored.contains(dev));
     }
 }

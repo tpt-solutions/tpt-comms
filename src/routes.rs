@@ -5,11 +5,11 @@
 //! - GET  /api/channels/{id}/files         files shared in a channel, newest first. Members only.
 //! - POST /api/files?channel=..&name=..    raw body upload, 100 MB limit. Members only. Returns 201 {id}.
 //! - GET  /api/files/{id}                  download, SHA-256 checked. Members only.
-//! - POST /api/presence/heartbeat          mesh node heartbeat. Only from the mesh address of the session.
+//! - POST /api/presence/heartbeat          mesh node heartbeat. Only from the mesh address of the session, and only from the bound device (?node=).
 //! - GET  /api/channels/{id}/members       roster with online state. Members only.
 
 use crate::api::is_member as channel_member;
-use crate::auth::{now, require_session, require_session_with_ip};
+use crate::auth::{now, require_bound_session_with_ip, require_session};
 use crate::bind::is_mesh_ip;
 use crate::chat::ChannelMessage;
 use crate::db::Db;
@@ -352,7 +352,7 @@ pub fn routes(db: Db, presence: Arc<Presence>, files_root: PathBuf) -> warp::fil
         let presence = presence.clone();
         warp::post()
             .and(warp::path!("api" / "presence" / "heartbeat"))
-            .and(require_session_with_ip(db.clone()))
+            .and(require_bound_session_with_ip(db.clone()))
             .and(warp::addr::remote())
             .map(move |(uid, session_ip): (String, String), remote: Option<SocketAddr>| {
                 if heartbeat_allowed(remote.map(|a| a.ip()), &session_ip) {

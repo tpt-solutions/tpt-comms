@@ -7,7 +7,7 @@
 //! futures_util traits). Using them directly keeps the dependency list to the
 //! approved manifest, so the StreamExt and SinkExt helpers are not used.
 
-use crate::auth::require_session;
+use crate::auth::require_bound_session_with_ip;
 use crate::db::Db;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -217,11 +217,11 @@ async fn run_socket(mut ws: WebSocket, user: String, db: Db, hub: Arc<Hub>, mut 
     }
 }
 
-/// The /ws route. The session cookie is checked before the upgrade, so an
-/// unauthenticated client never gets a socket.
+/// The /ws route. The session cookie and the bound device (?node=...) are checked before the
+/// upgrade, so an unauthenticated client, or one on another device, never gets a socket.
 pub fn ws_route(db: Db, hub: Arc<Hub>) -> warp::filters::BoxedFilter<(Response,)> {
     warp::path!("ws")
-        .and(require_session(db.clone()))
+        .and(require_bound_session_with_ip(db.clone()).map(|(user, _ip): (String, String)| user))
         .and(warp::ws())
         .map(move |user: String, ws: Ws| {
             let inbox = hub.connect(&user);
@@ -234,7 +234,9 @@ pub fn ws_route(db: Db, hub: Arc<Hub>) -> warp::filters::BoxedFilter<(Response,)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{create_session, handle_rejection, now};
+    use crate::auth::{bind_node, create_session, handle_rejection, now};
+    const NODE_A: &str = "device-chat-test-aaaa";
+    const NODE_B: &str = "device-chat-test-bbbb";
     use crate::db;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -324,6 +326,7 @@ mod tests {
         )
         .unwrap();
         let token = create_session(&conn, "alice", "100.64.0.7", now()).unwrap();
+        assert!(bind_node(&conn, "alice", NODE_A).unwrap());
         let db: Db = Arc::new(Mutex::new(conn));
 
         let routes = ws_route(db, Arc::new(Hub::new())).recover(handle_rejection);
@@ -333,8 +336,12 @@ mod tests {
         tokio::spawn(server);
 
         // Upgrade with the given cookie header, or with none.
-        let try_connect = |cookie: Option<String>| async move {
-            let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        let try_connect = |cookie: Option<String>, node: Option<&'static str>| async move {
+            let url = match node {
+                Some(n) => format!("ws://{addr}/ws?node={n}"),
+                None => format!("ws://{addr}/ws"),
+            };
+            let mut req = url.into_client_request().unwrap();
             if let Some(c) = cookie {
                 req.headers_mut().insert("cookie", HeaderValue::from_str(&c).unwrap());
             }
@@ -342,19 +349,27 @@ mod tests {
         };
 
         // No cookie: refused before the upgrade, with 401.
-        match try_connect(None).await {
+        match try_connect(None, Some(NODE_A)).await {
             Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 401),
             other => panic!("expected 401 refusal without a cookie, got {:?}", other.map(|_| "a socket")),
         }
 
         // A cookie that is not a live session: refused the same way.
-        match try_connect(Some("tpt_session=not-a-real-token".into())).await {
+        match try_connect(Some("tpt_session=not-a-real-token".into()), Some(NODE_A)).await {
             Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 401),
             other => panic!("expected 401 refusal for a bad cookie, got {:?}", other.map(|_| "a socket")),
         }
 
         // Control: the valid session does get a socket, so the refusals above are not a broken route.
-        assert!(try_connect(Some(format!("tpt_session={token}"))).await.is_ok());
+        assert!(try_connect(Some(format!("tpt_session={token}")), Some(NODE_A)).await.is_ok());
+
+        // The right cookie from another device, or with no device, is refused the same way.
+        for node in [Some(NODE_B), None] {
+            match try_connect(Some(format!("tpt_session={token}")), node).await {
+                Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 401),
+                other => panic!("expected 401 for node {node:?}, got {:?}", other.map(|_| "a socket")),
+            }
+        }
     }
 
     #[tokio::test]
@@ -371,7 +386,9 @@ mod tests {
             .unwrap();
         }
         let token_a = create_session(&conn, "alice", "100.64.0.7", now()).unwrap();
+        assert!(bind_node(&conn, "alice", NODE_A).unwrap());
         let token_b = create_session(&conn, "bob", "100.64.0.8", now()).unwrap();
+        assert!(bind_node(&conn, "bob", NODE_B).unwrap());
         let db: Db = Arc::new(Mutex::new(conn));
 
         let hub = Arc::new(Hub::new());
@@ -381,14 +398,14 @@ mod tests {
         let server = warp::serve(routes).incoming(listener).run();
         let server_task = tokio::spawn(server);
 
-        let connect = |token: String| async move {
-            let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        let connect = |token: String, node: &'static str| async move {
+            let mut req = format!("ws://{addr}/ws?node={node}").into_client_request().unwrap();
             req.headers_mut()
                 .insert("cookie", HeaderValue::from_str(&format!("tpt_session={token}")).unwrap());
             tokio_tungstenite::connect_async(req).await.unwrap().0
         };
-        let mut alice = connect(token_a).await;
-        let mut bob = connect(token_b).await;
+        let mut alice = connect(token_a, NODE_A).await;
+        let mut bob = connect(token_b, NODE_B).await;
 
         send_text_client(&mut alice, r#"{"to":"bob","body":"hi bob"}"#).await;
 

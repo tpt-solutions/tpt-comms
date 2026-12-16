@@ -12,11 +12,14 @@ pub type Db = Arc<Mutex<Connection>>;
 /// Creates every table the MVP needs. Safe to run on an existing database.
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users (
-    id          TEXT PRIMARY KEY,
-    email       TEXT NOT NULL UNIQUE,
-    role        TEXT NOT NULL CHECK (role IN ('admin', 'member')),
-    created_at  TEXT NOT NULL
+    id              TEXT PRIMARY KEY,
+    email           TEXT NOT NULL UNIQUE,
+    role            TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    created_at      TEXT NOT NULL,
+    -- SHA-256 of the device's node ID (see auth.rs). One device per user, one user per device.
+    mesh_node_hash  TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS users_mesh_node ON users(mesh_node_hash);
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id          TEXT PRIMARY KEY,
@@ -118,6 +121,21 @@ pub fn init(conn: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
+    // Databases made before device binding have no mesh_node_hash column. Add it before the schema
+    // creates the index on it. A new database gets the column from CREATE TABLE.
+    let users_table: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_node_column: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'mesh_node_hash'",
+        [],
+        |r| r.get(0),
+    )?;
+    if users_table == 1 && has_node_column == 0 {
+        conn.execute_batch("ALTER TABLE users ADD COLUMN mesh_node_hash TEXT;")?;
+    }
     conn.execute_batch(SCHEMA)?;
     if had_search_index == 0 {
         // Existing messages from before search was added must be indexed too.
@@ -208,5 +226,30 @@ mod tests {
         drop(restored);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn a_database_from_before_device_binding_gets_the_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The old users table, with no device column, and one existing user.
+        conn.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+             role TEXT NOT NULL CHECK (role IN ('admin', 'member')), created_at TEXT NOT NULL);
+             INSERT INTO users (id, email, role, created_at) VALUES ('old', 'old@tpt.local', 'admin', 'x');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let has: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'mesh_node_hash'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has, 1);
+        let kept: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+        assert!(crate::auth::bind_node(&conn, "old", "device-dddddddddddddddd").unwrap());
     }
 }

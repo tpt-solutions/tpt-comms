@@ -25,6 +25,7 @@ use warp::{http::StatusCode, reply::Response, Filter, Reply};
 #[derive(Deserialize)]
 struct DevLogin {
     email: String,
+    node_id: String,
 }
 
 fn with_db(db: Db) -> impl Filter<Extract = (Db,), Error = Infallible> + Clone {
@@ -54,6 +55,14 @@ fn dev_login_route(db: Db, enabled: bool) -> BoxedFilter<(Response,)> {
             let Some(user_id) = user else {
                 return StatusCode::UNAUTHORIZED.into_response();
             };
+            if !crate::auth::valid_node_id(&body.node_id) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            match crate::auth::bind_node(&conn, &user_id, &body.node_id) {
+                Ok(true) => {}
+                Ok(false) => return StatusCode::FORBIDDEN.into_response(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
             let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
             match create_session(&conn, &user_id, &ip, now()) {
                 Ok(token) => cookie_reply(&token).into_response(),
@@ -190,7 +199,7 @@ mod tests {
         let r = warp::test::request()
             .method("POST")
             .path("/api/dev/login")
-            .json(&serde_json::json!({ "email": "alice@tpt.local" }))
+            .json(&serde_json::json!({ "email": "alice@tpt.local", "node_id": "device-test-0000000000" }))
             .reply(&off)
             .await;
         assert_eq!(r.status(), 404);
@@ -200,7 +209,7 @@ mod tests {
         let r = warp::test::request()
             .method("POST")
             .path("/api/dev/login")
-            .json(&serde_json::json!({ "email": "nobody@tpt.local" }))
+            .json(&serde_json::json!({ "email": "nobody@tpt.local", "node_id": "device-test-0000000000" }))
             .reply(&on)
             .await;
         assert_eq!(r.status(), 401);
@@ -208,7 +217,7 @@ mod tests {
         let r = warp::test::request()
             .method("POST")
             .path("/api/dev/login")
-            .json(&serde_json::json!({ "email": "alice@tpt.local" }))
+            .json(&serde_json::json!({ "email": "alice@tpt.local", "node_id": "device-test-0000000000" }))
             .reply(&on)
             .await;
         assert_eq!(r.status(), 200);
