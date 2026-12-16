@@ -25,6 +25,12 @@ pub fn new_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+/// SHA-256 of a token, lower-case hex. Invite and bot tokens are stored only in this form.
+pub fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
 /// Stores a new session for the user and returns its token.
 pub fn create_session(conn: &Connection, user_id: &str, mesh_ip: &str, now: i64) -> Result<String> {
     let token = new_token();

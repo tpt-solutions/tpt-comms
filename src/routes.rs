@@ -28,6 +28,15 @@ use warp::{Filter, Reply};
 /// How many messages the history route returns.
 pub const HISTORY_LIMIT: i64 = 100;
 
+/// How many search results come back at most.
+pub const SEARCH_LIMIT: i64 = 50;
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    channel: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct UploadQuery {
     channel: String,
@@ -65,11 +74,11 @@ fn file_status(e: &FileError) -> StatusCode {
     }
 }
 
-fn status_only(code: StatusCode) -> Response {
+pub(crate) fn status_only(code: StatusCode) -> Response {
     warp::reply::with_status("", code).into_response()
 }
 
-fn json_with<T: Serialize>(code: StatusCode, body: &T) -> Response {
+pub(crate) fn json_with<T: Serialize>(code: StatusCode, body: &T) -> Response {
     warp::reply::with_status(warp::reply::json(body), code).into_response()
 }
 
@@ -133,6 +142,51 @@ pub fn channel_roster(
             MemberPresence { id, email, online }
         })
         .collect())
+}
+
+/// Turns the user's text into an FTS5 query: every word must match, and each word is quoted,
+/// so punctuation in the search box cannot cause a syntax error. None when there are no words.
+pub fn fts_query(text: &str) -> Option<String> {
+    let terms: Vec<String> = text
+        .split_whitespace()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// Searches channel messages in the channels this user belongs to. Optionally limited to one channel.
+/// Direct messages are not searched.
+pub fn search_messages(
+    conn: &Connection,
+    actor: &str,
+    text: &str,
+    channel: Option<&str>,
+) -> Result<Vec<ChannelMessage>, StatusCode> {
+    let Some(query) = fts_query(text) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.sender_id, m.channel_id, m.body, m.created_at
+             FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+             WHERE messages_fts MATCH ?1
+               AND m.channel_id IN (SELECT channel_id FROM memberships WHERE user_id = ?2)
+               AND (?3 IS NULL OR m.channel_id = ?3)
+             ORDER BY m.rowid DESC LIMIT ?4",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map(params![query, actor, channel, SEARCH_LIMIT], |r| {
+            Ok(ChannelMessage {
+                id: r.get(0)?,
+                from: r.get(1)?,
+                channel: r.get(2)?,
+                body: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Spec 5A (partial check). A heartbeat counts only when the request comes from a mesh
@@ -280,6 +334,20 @@ pub fn routes(db: Db, presence: Arc<Presence>, files_root: PathBuf) -> warp::fil
         })
         .boxed();
 
+    let search = warp::get()
+        .and(warp::path!("api" / "search"))
+        .and(warp::query::<SearchQuery>())
+        .and(require_session(db.clone()))
+        .and(with_db(db.clone()))
+        .map(|q: SearchQuery, uid: String, db: Db| {
+            let conn = db.lock().unwrap();
+            match search_messages(&conn, &uid, &q.q, q.channel.as_deref()) {
+                Ok(list) => json_with(StatusCode::OK, &list),
+                Err(code) => status_only(code),
+            }
+        })
+        .boxed();
+
     let heartbeat = {
         let presence = presence.clone();
         warp::post()
@@ -314,6 +382,9 @@ pub fn routes(db: Db, presence: Arc<Presence>, files_root: PathBuf) -> warp::fil
         .unify()
         .boxed()
         .or(heartbeat)
+        .unify()
+        .boxed()
+        .or(search)
         .unify()
         .boxed()
 }
@@ -392,6 +463,26 @@ mod tests {
         assert!(!heartbeat_allowed(Some(lan), "192.168.1.10"));
         // No remote address (for example an in-process test request): refused.
         assert!(!heartbeat_allowed(None, "100.64.0.7"));
+    }
+
+    #[test]
+    fn search_finds_words_for_members_only_and_survives_punctuation() {
+        let (db, _) = setup();
+        let conn = db.lock().unwrap();
+        crate::chat::store_channel_message(&conn, "alice", "c1", "deploy finished on the mesh").unwrap();
+        crate::chat::store_channel_message(&conn, "bob", "c1", "lunch at noon").unwrap();
+
+        let hits = search_messages(&conn, "bob", "deploy mesh", None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].body, "deploy finished on the mesh");
+        assert_eq!(search_messages(&conn, "bob", "deploy", Some("c1")).unwrap().len(), 1);
+        // Every word must match.
+        assert!(search_messages(&conn, "bob", "deploy lunch", None).unwrap().is_empty());
+        // Quotes and operators in the search box are plain text, not syntax errors.
+        assert!(search_messages(&conn, "bob", "\"unbalanced AND (OR *", None).is_ok());
+        // carol is not in the channel, so she sees nothing.
+        assert!(search_messages(&conn, "carol", "deploy", None).unwrap().is_empty());
+        assert!(search_messages(&conn, "bob", "   ", None).unwrap().is_empty());
     }
 
     #[test]

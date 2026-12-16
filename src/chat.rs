@@ -108,7 +108,7 @@ pub fn store_channel_message(conn: &Connection, from: &str, channel: &str, body:
 }
 
 /// Every user in the channel, for delivery.
-fn channel_members(conn: &Connection, channel: &str) -> Result<Vec<String>, String> {
+pub(crate) fn channel_members(conn: &Connection, channel: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare("SELECT user_id FROM memberships WHERE channel_id = ?1")
         .map_err(|e| e.to_string())?;

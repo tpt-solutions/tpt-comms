@@ -6,6 +6,8 @@
 
 use crate::api;
 use crate::auth::{cookie_reply, create_session, handle_rejection, now};
+use crate::bots;
+use crate::invites;
 use crate::chat::{self, Hub};
 use crate::db::Db;
 use crate::presence::Presence;
@@ -72,6 +74,8 @@ pub fn app(
 ) -> BoxedFilter<(Response,)> {
     let api = api::routes(db.clone());
     let extra = routes::routes(db.clone(), presence, files_root);
+    let bot_routes = bots::routes(db.clone(), hub.clone());
+    let invite_routes = invites::routes(db.clone());
     let ws = chat::ws_route(db.clone(), hub);
     let login = dev_login_route(db, dev_login);
     let files = warp::get()
@@ -79,6 +83,12 @@ pub fn app(
         .map(|file: warp::fs::File| file.into_response())
         .boxed();
     api.or(extra)
+        .unify()
+        .boxed()
+        .or(bot_routes)
+        .unify()
+        .boxed()
+        .or(invite_routes)
         .unify()
         .boxed()
         .or(ws)

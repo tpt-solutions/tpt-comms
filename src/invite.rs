@@ -1,19 +1,14 @@
 //! Magic link token validation (spec section 5B and section 6, "Validation").
 //!
 //! The real check belongs to tpt-identity: an Ed25519-signed JWT with a
-//! 15-minute expiry. That endpoint is not built yet, and the approved
-//! manifest has no signature crate. So this module puts validation behind
-//! a trait, and the tests use StubIdentity, an in-memory registry of issued
-//! tokens. The stub checks that a token was issued and that it is unused.
-//! It does not check a signature.
+//! 15-minute expiry. Until that exists, invites are issued by an admin on this
+//! server and stored in the invites table (see invites.rs). `DbIdentity` checks
+//! them against that table. It does not check a signature. The stub used in the
+//! tests is kept so the T6 done-when tests still hold.
 
-// No route calls this module yet. It is kept and tested so the tpt-identity client
-// can replace the stub without changing callers. Remove this when a route uses it.
-#![allow(dead_code)]
-
-use crate::auth::new_token;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::auth::{new_token, token_hash};
+use crate::db::Db;
+use rusqlite::{params, OptionalExtension};
 
 /// Magic links expire after 15 minutes (spec section 5B).
 pub const INVITE_LIFETIME_SECS: i64 = 15 * 60;
@@ -39,55 +34,117 @@ pub trait IdentityClient {
     fn validate(&self, token: &str, now: i64) -> Result<Invite, InviteError>;
 }
 
-struct Issued {
-    invite: Invite,
-    issued_at: i64,
-    used: bool,
+/// Validates invites issued by this server, stored in the invites table.
+pub struct DbIdentity {
+    pub db: Db,
 }
 
-/// Stub for tpt-identity. Holds issued tokens in memory.
-#[derive(Default)]
-pub struct StubIdentity {
-    issued: Mutex<HashMap<String, Issued>>,
-}
-
-impl StubIdentity {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Issues a magic link token for the email and role.
-    pub fn issue(&self, email: &str, role: &str, now: i64) -> String {
-        let token = new_token();
-        self.issued.lock().unwrap().insert(
-            token.clone(),
-            Issued {
-                invite: Invite { email: email.to_string(), role: role.to_string() },
-                issued_at: now,
-                used: false,
-            },
-        );
-        token
-    }
-}
-
-impl IdentityClient for StubIdentity {
+impl IdentityClient for DbIdentity {
     fn validate(&self, token: &str, now: i64) -> Result<Invite, InviteError> {
-        let mut issued = self.issued.lock().unwrap();
-        let entry = issued.get_mut(token).ok_or(InviteError::Tampered)?;
-        if now - entry.issued_at > INVITE_LIFETIME_SECS {
+        let conn = self.db.lock().unwrap();
+        let row: Option<(String, String, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT email, role, issued_at, used_at FROM invites WHERE token_hash = ?1",
+                params![token_hash(token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (email, role, issued_at, used_at) = row.ok_or(InviteError::Tampered)?;
+        if now - issued_at > INVITE_LIFETIME_SECS {
             return Err(InviteError::Expired);
         }
-        if entry.used {
+        if used_at.is_some() {
             return Err(InviteError::Reused);
         }
-        entry.used = true;
-        Ok(entry.invite.clone())
+        // The WHERE clause makes the claim atomic: a concurrent accept cannot also succeed.
+        let claimed = conn
+            .execute(
+                "UPDATE invites SET used_at = ?1 WHERE token_hash = ?2 AND used_at IS NULL",
+                params![now, token_hash(token)],
+            )
+            .unwrap_or(0);
+        if claimed != 1 {
+            return Err(InviteError::Reused);
+        }
+        Ok(Invite { email, role })
+    }
+}
+
+/// Stores a new invite for `email` and returns the token. The token is shown once; only its hash is kept.
+pub fn store_invite(
+    conn: &rusqlite::Connection,
+    issued_by: &str,
+    email: &str,
+    role: &str,
+    now: i64,
+) -> rusqlite::Result<String> {
+    let token = new_token();
+    conn.execute(
+        "INSERT INTO invites (token_hash, email, role, issued_by, issued_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![token_hash(&token), email, role, issued_by, now],
+    )?;
+    Ok(token)
+}
+
+/// Simple in-memory stand-in, used only by the tests in this module.
+#[cfg(test)]
+mod stub {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct Issued {
+        invite: Invite,
+        issued_at: i64,
+        used: bool,
+    }
+
+    #[derive(Default)]
+    pub struct StubIdentity {
+        issued: Mutex<HashMap<String, Issued>>,
+    }
+
+    impl StubIdentity {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Issues a magic link token for the email and role.
+        pub fn issue(&self, email: &str, role: &str, now: i64) -> String {
+            let token = new_token();
+            self.issued.lock().unwrap().insert(
+                token.clone(),
+                Issued {
+                    invite: Invite { email: email.to_string(), role: role.to_string() },
+                    issued_at: now,
+                    used: false,
+                },
+            );
+            token
+        }
+    }
+
+    impl IdentityClient for StubIdentity {
+        fn validate(&self, token: &str, now: i64) -> Result<Invite, InviteError> {
+            let mut issued = self.issued.lock().unwrap();
+            let entry = issued.get_mut(token).ok_or(InviteError::Tampered)?;
+            if now - entry.issued_at > INVITE_LIFETIME_SECS {
+                return Err(InviteError::Expired);
+            }
+            if entry.used {
+                return Err(InviteError::Reused);
+            }
+            entry.used = true;
+            Ok(entry.invite.clone())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::stub::StubIdentity;
     use super::*;
 
     const T0: i64 = 1_800_000_000;
@@ -127,5 +184,37 @@ mod tests {
         let token = stub.issue("new@example.test", "member", T0);
         assert!(stub.validate(&token, T0).is_ok());
         assert_eq!(stub.validate(&token, T0), Err(InviteError::Reused));
+    }
+
+    #[test]
+    fn db_invites_follow_the_same_rules() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, role, created_at) VALUES ('admin', 'admin@tpt.local', 'admin', '2026-12-10T00:00:00Z');",
+        )
+        .unwrap();
+        let db: Db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let identity = DbIdentity { db: db.clone() };
+
+        let good = store_invite(&db.lock().unwrap(), "admin", "new@tpt.local", "member", T0).unwrap();
+        let expired = store_invite(&db.lock().unwrap(), "admin", "old@tpt.local", "member", T0).unwrap();
+        let bad = format!("{good}x");
+
+        assert_eq!(identity.validate(&bad, T0), Err(InviteError::Tampered));
+        assert_eq!(identity.validate(&expired, T0 + INVITE_LIFETIME_SECS + 1), Err(InviteError::Expired));
+        assert_eq!(
+            identity.validate(&good, T0 + 1).unwrap(),
+            Invite { email: "new@tpt.local".into(), role: "member".into() }
+        );
+        assert_eq!(identity.validate(&good, T0 + 2), Err(InviteError::Reused));
+
+        // Only the hash is stored, never the token itself.
+        let stored: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM invites WHERE token_hash = ?1", params![good], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 0);
     }
 }

@@ -59,7 +59,7 @@ pub struct ChannelInfo {
     pub name: String,
 }
 
-fn is_admin(conn: &Connection, user_id: &str) -> ApiResult<bool> {
+pub(crate) fn is_admin(conn: &Connection, user_id: &str) -> ApiResult<bool> {
     let role: Option<String> = conn
         .query_row("SELECT role FROM users WHERE id = ?1", params![user_id], |r| r.get(0))
         .optional()

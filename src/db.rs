@@ -67,6 +67,34 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at  INTEGER NOT NULL,
     expires_at  INTEGER NOT NULL
 );
+
+-- Admin invite links. Only the SHA-256 of the token is stored. Single use, 15 minutes.
+CREATE TABLE IF NOT EXISTS invites (
+    token_hash  TEXT PRIMARY KEY,
+    email       TEXT NOT NULL,
+    role        TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    issued_by   TEXT NOT NULL REFERENCES users(id),
+    issued_at   INTEGER NOT NULL,
+    used_at     INTEGER
+);
+
+-- Bot tokens. A bot is a user; its token can post only to its own channel.
+CREATE TABLE IF NOT EXISTS bot_tokens (
+    token_hash  TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    channel_id  TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL,
+    revoked_at  TEXT
+);
+
+-- Full-text search over channel and direct messages, kept in step by triggers.
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
+END;
 ";
 
 /// Opens (or creates) the database file, turns on foreign keys, and applies the schema.
@@ -79,12 +107,41 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// Applies the schema to an open connection.
 pub fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    conn.execute_batch(SCHEMA)
+    let had_search_index: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name = 'messages_fts'",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute_batch(SCHEMA)?;
+    if had_search_index == 0 {
+        // Existing messages from before search was added must be indexed too.
+        conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_index_is_rebuilt_for_messages_saved_before_it_existed() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, role, created_at) VALUES ('u', 'u@tpt.local', 'member', '2026-12-10T00:00:00Z');
+             INSERT INTO workspaces (id, name, created_at) VALUES ('w', 'TPT', '2026-12-10T00:00:00Z');
+             INSERT INTO channels (id, workspace_id, name, created_at) VALUES ('c', 'w', 'general', '2026-12-10T00:00:00Z');
+             INSERT INTO memberships (user_id, channel_id) VALUES ('u', 'c');
+             DROP TRIGGER messages_ai; DROP TRIGGER messages_ad; DROP TABLE messages_fts;
+             INSERT INTO messages (id, sender_id, channel_id, recipient_id, body, created_at)
+               VALUES ('old', 'u', 'c', NULL, 'written before search existed', '2026-12-10T00:00:00Z');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let hits = crate::routes::search_messages(&conn, "u", "before", None).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
 
     #[test]
     fn schema_creates_tables() {

@@ -7,7 +7,8 @@
 use crate::bind::check_bind_addr;
 use rusqlite::{Connection, Result};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -36,6 +37,46 @@ pub fn backup(conn: &Connection, dest: &Path) -> std::result::Result<(), String>
     }
     let text = dest.to_str().ok_or("backup path is not valid text")?;
     conn.execute("VACUUM INTO ?1", [text]).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A sortable, file-name-safe stamp such as 20261216-021500. Sorting the names sorts by time.
+pub fn stamp(t: OffsetDateTime) -> String {
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.year(),
+        t.month() as u8,
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// Writes a dated copy into `dir` and keeps only the newest `keep` copies in that folder.
+/// Only files named comms-<stamp>.sqlite3 are ever removed.
+pub fn backup_rotating(conn: &Connection, dir: &Path, keep: usize, at: OffsetDateTime) -> std::result::Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(format!("comms-{}.sqlite3", stamp(at)));
+    backup(conn, &dest)?;
+    prune(dir, keep)?;
+    Ok(dest)
+}
+
+/// Removes the oldest dated copies so that at most `keep` remain. Returns how many were removed.
+pub fn prune(dir: &Path, keep: usize) -> std::result::Result<usize, String> {
+    let mut copies: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("comms-") && n.ends_with(".sqlite3"))
+        })
+        .collect();
+    copies.sort();
+    let excess = copies.len().saturating_sub(keep);
+    for old in &copies[..excess] {
+        std::fs::remove_file(old).map_err(|e| e.to_string())?;
+    }
+    Ok(excess)
 }
 
 fn count(conn: &Connection, table: &str) -> Result<i64> {
@@ -76,7 +117,10 @@ pub fn doctor(conn: &Connection, bind: &str, web_dir: &Path, files_root: &Path, 
 
     match bind.parse::<SocketAddr>() {
         Ok(addr) => match check_bind_addr(addr) {
-            Ok(_) => out.push(check(Level::Ok, format!("bind address {addr} is a mesh address"))),
+            Ok(_) => out.push(check(
+                Level::Ok,
+                format!("bind address {addr} is in the mesh range (config only; the interface is not checked)"),
+            )),
             Err(e) => out.push(check(Level::Fail, e.to_string())),
         },
         Err(e) => out.push(check(Level::Fail, format!("TPT_COMMS_BIND {bind} is not an address: {e}"))),
@@ -151,6 +195,38 @@ mod tests {
         // Refuses to overwrite.
         assert!(backup(&conn, &dest).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_backups_keep_only_the_newest() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        let dir = temp("rotate");
+        let mut last = PathBuf::new();
+        for secs in [1_800_000_000i64, 1_800_086_400, 1_800_172_800] {
+            let at = OffsetDateTime::from_unix_timestamp(secs).unwrap();
+            last = backup_rotating(&conn, &dir, 2, at).unwrap();
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(last.file_name().unwrap().to_string_lossy(), names[1].as_str());
+        // A file the tool did not write is never removed.
+        std::fs::write(dir.join("notes.txt"), "keep me").unwrap();
+        prune(&dir, 1).unwrap();
+        assert!(dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_sorts_by_time() {
+        let a = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let b = OffsetDateTime::from_unix_timestamp(1_800_000_001).unwrap();
+        assert!(stamp(a) < stamp(b));
+        assert_eq!(stamp(a).len(), 15);
     }
 
     #[test]

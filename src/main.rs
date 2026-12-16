@@ -2,11 +2,13 @@ mod admin;
 mod api;
 mod auth;
 mod bind;
+mod bots;
 mod chat;
 mod clock;
 mod db;
 mod files;
 mod invite;
+mod invites;
 mod presence;
 mod routes;
 mod server;
@@ -25,6 +27,7 @@ use std::sync::{Arc, Mutex};
 /// Subcommands (run them with the server stopped or running):
 ///   seed <email>      create the first admin and the TPT workspace with #general
 ///   backup <file>     write a consistent copy of the database (safe while running)
+///   backup-to <dir>   write a dated copy into dir, keeping the newest TPT_COMMS_BACKUP_KEEP (default 14)
 ///   doctor            check the install and print what to fix
 #[tokio::main]
 async fn main() {
@@ -66,6 +69,24 @@ async fn main() {
             };
             match admin::backup(&conn, Path::new(dest)) {
                 Ok(()) => println!("backup written to {dest}"),
+                Err(e) => {
+                    eprintln!("backup failed: {e}");
+                    exit(1)
+                }
+            }
+            return;
+        }
+        Some("backup-to") => {
+            let Some(dir) = args.get(2) else {
+                eprintln!("usage: tpt-comms-server backup-to <folder>");
+                exit(2)
+            };
+            let keep: usize = std::env::var("TPT_COMMS_BACKUP_KEEP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(14);
+            match admin::backup_rotating(&conn, Path::new(dir), keep, time::OffsetDateTime::now_utc()) {
+                Ok(path) => println!("backup written to {}", path.display()),
                 Err(e) => {
                     eprintln!("backup failed: {e}");
                     exit(1)
