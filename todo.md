@@ -1,7 +1,7 @@
 # tpt-comms todo
 
 Source: spec.txt (original design, unchanged). Answers recorded in OPEN_QUESTIONS.md.
-Scope: this project writes only inside tpt-comms. Section 5 changes live in tpt-mesh, tpt-identity and tpt-swarm (on GitHub). Those are tested here with stubs.
+Scope: this project writes only inside tpt-comms. Nothing here depends on tpt-identity or tpt-swarm: invites, invite signing, invite email and bot posts are built inside tpt-comms (decisions.md, 2026-12-17). tpt-mesh's node-ID endpoint (spec 5A) is still not used.
 
 - [x] T0. Check the toolchain
   - Depends on: none

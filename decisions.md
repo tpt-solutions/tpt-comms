@@ -236,3 +236,12 @@
 - Tests: RFC 4231 vectors, sign/tamper/wrong key, key persistence, db invites (tampered, revoked, wrong-key, expired, reused), outbox file, SMTP dialogue against a fake server with dot-stuffing, header injection refused, failed send revokes, accept over HTTP. 60 tests pass, plus the ignored harness.
 - Browser run: 11/11 on loopback. The page shows only "Invitation saved ..." or "Invitation emailed ..."; the harness reads the link from the outbox .eml file.
 - Not done: no TLS on the relay link; no rate limit on accept; a relay may be used only from mesh addresses (operator must set this up). The mesh bind and live presence are still unverified (OPEN_QUESTIONS.md).
+
+## 2026-12-17: no dependency on tpt-identity or tpt-swarm (internal replacements)
+- Instruction from the person: if tpt-identity and tpt-swarm do not match what is needed, build an internal custom solution.
+- Audit of every place that named them. Each one now has an internal version in tpt-comms:
+  - Onboarding and sign-in (spec 5B, tpt-identity): invite links, signed by HMAC-SHA256 under a server key (src/signing.rs, src/invite.rs, src/invites.rs).
+  - Invite email and background mail (spec 5B/5C, tpt-swarm): src/mail.rs, via TPT_COMMS_SMTP or the outbox folder.
+  - Bot posts (spec 5C, tpt-swarm): src/bots.rs. Bots post with their own tokens.
+- Stale comments that still said "until tpt-identity is wired in" were corrected (server.rs, README). The dev login is test-only and remains off by default.
+- Still not built: tpt-mesh node-ID binding (spec 5A) and the mesh-key binding from spec 5B. Neither depends on tpt-identity or tpt-swarm, and both need a separate decision.

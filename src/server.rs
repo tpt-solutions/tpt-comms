@@ -1,8 +1,8 @@
 //! Server routes and seeding (spec sections 2A, 2B, 2C).
 //!
 //! The app serves the API, the WebSocket, and the static web client from one
-//! address. A dev login route exists only when TPT_COMMS_DEV_LOGIN=1. It is a
-//! stand-in until tpt-identity onboarding is wired in (see decisions.md).
+//! address. A dev login route exists only when TPT_COMMS_DEV_LOGIN=1, for testing.
+//! People sign in through invite links (invites.rs), which need no external service.
 
 use crate::api;
 use crate::auth::{cookie_reply, create_session, handle_rejection, now};

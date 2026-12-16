@@ -19,7 +19,7 @@ design and [REPORT.md](REPORT.md) for what is built and what is not.
 cd web; trunk build --release; cd ..
 
 # 2. Start the server on your tpt-mesh address, with your first admin.
-#    -DevLogin turns on sign-in by email. It is the only sign-in path until tpt-identity is wired in.
+#    -DevLogin turns on sign-in by email, for testing only. Real people sign in through invite links.
 .\scripts\run.ps1 -Bind 100.64.0.1:8080 -Seed you@example.com -DevLogin
 
 # 3. Open http://100.64.0.1:8080 from a machine on the mesh and sign in with that email
