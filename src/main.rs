@@ -9,9 +9,11 @@ mod db;
 mod files;
 mod invite;
 mod invites;
+mod mail;
 mod presence;
 mod routes;
 mod server;
+mod signing;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,10 @@ use std::sync::{Arc, Mutex};
 /// data/comms.sqlite3), TPT_COMMS_WEB (built client, default web/dist), and
 /// TPT_COMMS_DEV_LOGIN=1 to enable the dev login route. Files go under the folder
 /// that holds the database (data/files/...).
+/// Invite email: TPT_COMMS_SMTP=host:port sends through a relay on the mesh (no TLS).
+/// Without it, each email is written to data/outbox/ as a .eml file (it holds live links).
+/// TPT_COMMS_MAIL_FROM (default tpt-comms@localhost) and TPT_COMMS_PUBLIC_URL (default
+/// http://<TPT_COMMS_BIND>) set the sender and the link's address.
 ///
 /// Subcommands (run them with the server stopped or running):
 ///   seed <email>      create the first admin and the TPT workspace with #general
@@ -124,13 +130,27 @@ async fn main() {
         tracing::warn!("dev login is enabled (TPT_COMMS_DEV_LOGIN=1). Do not use this in production.");
     }
 
+    // Invite email: an SMTP relay on the mesh if TPT_COMMS_SMTP is set, otherwise an outbox folder.
+    let mail_from = std::env::var("TPT_COMMS_MAIL_FROM").unwrap_or_else(|_| "tpt-comms@localhost".into());
+    let mailer = match std::env::var("TPT_COMMS_SMTP") {
+        Ok(addr) if !addr.trim().is_empty() => mail::Mailer::Smtp { addr: addr.trim().into(), from: mail_from },
+        _ => mail::Mailer::Outbox { dir: files_root.join("outbox"), from: mail_from },
+    };
+    tracing::info!("invite email delivery: {}", mailer.label());
+    let public_url = std::env::var("TPT_COMMS_PUBLIC_URL").unwrap_or_else(|_| format!("http://{addr}"));
+
+    let settings = server::AppSettings {
+        web_dir,
+        files_root,
+        dev_login,
+        mailer: Arc::new(mailer),
+        public_url,
+    };
     let routes = server::app(
         Arc::new(Mutex::new(conn)),
         Arc::new(chat::Hub::new()),
         Arc::new(presence::Presence::new()),
-        web_dir,
-        files_root,
-        dev_login,
+        settings,
     );
     tracing::info!("tpt-comms-server listening on http://{addr}");
     warp::serve(routes).run(addr).await;

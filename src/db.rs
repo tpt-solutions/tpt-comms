@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS bot_tokens (
     revoked_at  TEXT
 );
 
+-- Server settings. Holds the invite signing key (see signing.rs).
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+
 -- Full-text search over channel and direct messages, kept in step by triggers.
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid');
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN

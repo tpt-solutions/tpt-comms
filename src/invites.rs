@@ -1,23 +1,26 @@
-//! Admin invite links (spec sections 5B and 6), until tpt-identity and tpt-swarm send the email.
+//! Admin invite links (spec sections 5B and 6). The link goes to the invitee by email.
 //!
-//! - POST /api/invites {"email", "role"}  admin only. Returns 201 {"token", "path"}.
-//!   The admin sends the link to the person. `path` is "/?invite=<token>".
+//! - POST /api/invites {"email", "role"}  admin only. Creates a signed invite, emails the
+//!   link, and returns 201 {"sent_to", "delivery", "expires_in_seconds"}. The token and the
+//!   link are never returned to the admin. `delivery` is "smtp" or "outbox" (see mail.rs).
 //! - POST /api/invites/accept {"token"}   no session. Validates the invite (15 minutes, once),
 //!   creates the user if needed, joins #general, and sets the session cookie.
 //!
 //! Errors: 400 bad email or role, 401 not a valid token, 403 not an admin,
-//! 410 expired or already used.
+//! 410 expired or already used, 503 the email could not be sent (the invite is revoked).
 
 use crate::api::is_admin;
-use crate::auth::{now, require_session, session_cookie};
 use crate::auth::create_session;
+use crate::auth::{now, require_session, session_cookie};
 use crate::db::Db;
-use crate::invite::{store_invite, DbIdentity, IdentityClient, InviteError};
-use crate::routes::{json_with, status_only};
+use crate::invite::{issue_token, revoke_token, DbIdentity, IdentityClient, InviteError, INVITE_LIFETIME_SECS};
+use crate::mail::Mailer;
+use crate::routes::{blocking, json_with, status_only};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use warp::http::StatusCode;
 use warp::reply::Response;
 use warp::{Filter, Reply};
@@ -33,32 +36,81 @@ struct AcceptBody {
     token: String,
 }
 
-#[derive(Serialize)]
-struct Issued {
-    token: String,
-    path: String,
+/// What the admin sees after an invite is sent. No token, no link.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Sent {
+    pub sent_to: String,
+    pub delivery: &'static str,
+    pub expires_in_seconds: i64,
 }
 
 fn with_db(db: Db) -> impl Filter<Extract = (Db,), Error = Infallible> + Clone {
     warp::any().map(move || db.clone())
 }
 
-/// Creates an invite. Admins only. The email must look like an address, and the role must be admin or member.
+/// Normalises an email (trimmed, lower case) and rejects anything that is not a plausible address.
+/// Whitespace and control characters are refused, since the address goes into mail headers.
+fn checked_email(raw: &str) -> Result<String, StatusCode> {
+    let email = raw.trim().to_lowercase();
+    let plausible = email.len() <= 254
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        });
+    if plausible {
+        Ok(email)
+    } else {
+        Err(StatusCode::BAD_REQUEST)
+    }
+}
+
+/// Creates a signed invite row. Admins only. Returns the token, which the caller must deliver and never show.
 pub fn issue(conn: &Connection, actor: &str, email: &str, role: &str, now: i64) -> Result<String, StatusCode> {
     if !is_admin(conn, actor)? {
         return Err(StatusCode::FORBIDDEN);
     }
-    let email = email.trim().to_lowercase();
-    let plausible = email.len() <= 254 && email.split_once('@').is_some_and(|(local, domain)| {
-        !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
-    });
-    if !plausible {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let email = checked_email(email)?;
     if role != "admin" && role != "member" {
         return Err(StatusCode::BAD_REQUEST);
     }
-    store_invite(conn, actor, &email, role, now).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    issue_token(conn, actor, &email, role, now).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Issues an invite and emails the link. Blocks while the mail is sent, so call it from a blocking thread.
+/// If the mail cannot be sent, the invite is deleted and 503 is returned.
+pub fn issue_and_send(
+    db: &Db,
+    actor: &str,
+    email: &str,
+    role: &str,
+    now: i64,
+    mailer: &Mailer,
+    public_url: &str,
+) -> Result<Sent, StatusCode> {
+    let email = checked_email(email)?;
+    // The lock is released before the network send, so a slow relay does not block other requests.
+    let token = {
+        let conn = db.lock().unwrap();
+        issue(&conn, actor, &email, role, now)?
+    };
+    let link = format!("{}/?invite={token}", public_url.trim_end_matches('/'));
+    let body = format!(
+        "You have been invited to tpt-comms.\n\n\
+         Open this link within 15 minutes. It works once.\n\n\
+         {link}\n\n\
+         If you did not expect this message, you can ignore it.\n"
+    );
+    if let Err(e) = mailer.send(&email, "Your tpt-comms invitation", &body) {
+        tracing::warn!("invite email not sent via {}: {e}", mailer.label());
+        let conn = db.lock().unwrap();
+        let _ = revoke_token(&conn, &token);
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Sent { sent_to: email, delivery: mailer.label(), expires_in_seconds: INVITE_LIFETIME_SECS })
 }
 
 /// Accepts an invite. Returns the user's email and the new session token.
@@ -100,20 +152,28 @@ struct Accepted {
 }
 
 /// The invite routes. Issuing needs a session. Accepting needs only the token.
-pub fn routes(db: Db) -> warp::filters::BoxedFilter<(Response,)> {
+pub fn routes(db: Db, mailer: Arc<Mailer>, public_url: String) -> warp::filters::BoxedFilter<(Response,)> {
     let issue_route = warp::post()
         .and(warp::path!("api" / "invites"))
         .and(require_session(db.clone()))
         .and(warp::body::json::<IssueBody>())
         .and(with_db(db.clone()))
-        .map(|uid: String, body: IssueBody, db: Db| {
-            let conn = db.lock().unwrap();
-            match issue(&conn, &uid, &body.email, &body.role, now()) {
-                Ok(token) => {
-                    let path = format!("/?invite={token}");
-                    json_with(StatusCode::CREATED, &Issued { token, path })
-                }
-                Err(code) => status_only(code),
+        .and_then(move |uid: String, body: IssueBody, db: Db| {
+            let mailer = mailer.clone();
+            let public_url = public_url.clone();
+            async move {
+                let result = match blocking(move || {
+                    issue_and_send(&db, &uid, &body.email, &body.role, now(), &mailer, &public_url)
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(code) => return Ok(status_only(code)),
+                };
+                Ok::<_, warp::Rejection>(match result {
+                    Ok(sent) => json_with(StatusCode::CREATED, &sent),
+                    Err(code) => status_only(code),
+                })
             }
         })
         .boxed();
@@ -147,7 +207,8 @@ mod tests {
     use super::*;
     use crate::auth::session_for_token;
     use crate::db;
-    use std::sync::{Arc, Mutex};
+    use std::fs;
+    use std::sync::Mutex;
 
     const T0: i64 = 1_800_000_000;
 
@@ -169,6 +230,11 @@ mod tests {
             .unwrap()
     }
 
+    fn outbox(tag: &str) -> (Mailer, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tpt-invites-{tag}-{}", uuid::Uuid::new_v4()));
+        (Mailer::Outbox { dir: dir.clone(), from: "tpt-comms@localhost".into() }, dir)
+    }
+
     #[test]
     fn only_admins_issue_and_the_email_and_role_are_checked() {
         let db = setup();
@@ -178,6 +244,15 @@ mod tests {
         assert_eq!(issue(&conn, &admin, "not-an-email", "member", T0), Err(StatusCode::BAD_REQUEST));
         assert_eq!(issue(&conn, &admin, "new@tpt.local", "owner", T0), Err(StatusCode::BAD_REQUEST));
         assert!(issue(&conn, &admin, " New@TPT.local ", "member", T0).is_ok());
+    }
+
+    #[test]
+    fn control_characters_and_spaces_in_the_email_are_refused() {
+        assert_eq!(checked_email("a@tpt.local\r\nBcc: x@evil.test"), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(checked_email("a b@tpt.local"), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(checked_email("a@b@tpt.local"), Err(StatusCode::BAD_REQUEST));
+        assert!(checked_email("a@tpt.local.").is_err());
+        assert_eq!(checked_email(" A@TPT.local ").unwrap(), "a@tpt.local");
     }
 
     #[test]
@@ -209,12 +284,60 @@ mod tests {
         assert_eq!(accept(&db, &token, "100.64.0.20", T0 + 62), Err(StatusCode::GONE));
     }
 
+    #[test]
+    fn outbox_delivery_returns_no_token_and_the_email_carries_the_link() {
+        let db = setup();
+        let admin = admin_id(&db);
+        let (mailer, dir) = outbox("link");
+        let sent = issue_and_send(
+            &db,
+            &admin,
+            " New@TPT.local ",
+            "member",
+            T0,
+            &mailer,
+            "http://127.0.0.1:8080/",
+        )
+        .unwrap();
+        assert_eq!(
+            sent,
+            Sent { sent_to: "new@tpt.local".into(), delivery: "outbox", expires_in_seconds: 900 }
+        );
+
+        let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let text = fs::read_to_string(&file).unwrap();
+        let link = text.split_whitespace().find(|w| w.starts_with("http://127.0.0.1:8080/?invite=")).unwrap();
+        let token = link.split_once("?invite=").unwrap().1;
+        let (email, _) = accept(&db, token, "100.64.0.30", T0 + 1).unwrap();
+        assert_eq!(email, "new@tpt.local");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_send_revokes_the_invite() {
+        let db = setup();
+        let admin = admin_id(&db);
+        // Nothing listens on port 1, so the connection is refused.
+        let mailer = Mailer::Smtp { addr: "127.0.0.1:1".into(), from: "tpt-comms@localhost".into() };
+        assert_eq!(
+            issue_and_send(&db, &admin, "lost@tpt.local", "member", T0, &mailer, "http://127.0.0.1:8080"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let rows: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM invites WHERE email = 'lost@tpt.local'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
     #[tokio::test]
     async fn accept_route_sets_a_session_cookie_over_http() {
         let db = setup();
         let admin = admin_id(&db);
         let token = issue(&db.lock().unwrap(), &admin, "web@tpt.local", "member", crate::auth::now()).unwrap();
-        let routes = routes(db.clone());
+        let (mailer, _dir) = outbox("route");
+        let routes = routes(db.clone(), Arc::new(mailer), "http://127.0.0.1:8080".into());
         let r = warp::test::request()
             .method("POST")
             .path("/api/invites/accept")

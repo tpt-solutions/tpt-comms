@@ -10,6 +10,7 @@ use crate::bots;
 use crate::invites;
 use crate::chat::{self, Hub};
 use crate::db::Db;
+use crate::mail::Mailer;
 use crate::presence::Presence;
 use crate::routes;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -62,24 +63,27 @@ fn dev_login_route(db: Db, enabled: bool) -> BoxedFilter<(Response,)> {
         .boxed()
 }
 
-/// The whole server: API, history, files, presence, WebSocket, dev login, and the
-/// static web client at `/`. `files_root` is the folder that holds the files/ tree.
-pub fn app(
-    db: Db,
-    hub: Arc<Hub>,
-    presence: Arc<Presence>,
-    web_dir: PathBuf,
-    files_root: PathBuf,
-    dev_login: bool,
-) -> BoxedFilter<(Response,)> {
+/// Settings the app is built from. `files_root` is the folder that holds the files/ tree.
+/// `public_url` is the address put in invite emails, for example http://100.64.0.1:8080.
+pub struct AppSettings {
+    pub web_dir: PathBuf,
+    pub files_root: PathBuf,
+    pub dev_login: bool,
+    pub mailer: Arc<Mailer>,
+    pub public_url: String,
+}
+
+/// The whole server: API, history, files, presence, WebSocket, invites, dev login, and the
+/// static web client at `/`.
+pub fn app(db: Db, hub: Arc<Hub>, presence: Arc<Presence>, settings: AppSettings) -> BoxedFilter<(Response,)> {
     let api = api::routes(db.clone());
-    let extra = routes::routes(db.clone(), presence, files_root);
+    let extra = routes::routes(db.clone(), presence, settings.files_root);
     let bot_routes = bots::routes(db.clone(), hub.clone());
-    let invite_routes = invites::routes(db.clone());
+    let invite_routes = invites::routes(db.clone(), settings.mailer, settings.public_url);
     let ws = chat::ws_route(db.clone(), hub);
-    let login = dev_login_route(db, dev_login);
+    let login = dev_login_route(db, settings.dev_login);
     let files = warp::get()
-        .and(warp::fs::dir(web_dir))
+        .and(warp::fs::dir(settings.web_dir))
         .map(|file: warp::fs::File| file.into_response())
         .boxed();
     api.or(extra)
@@ -162,6 +166,17 @@ mod tests {
         dir
     }
 
+    /// Settings for a test app: the web client in `web`, mail to an outbox under `web`.
+    fn test_settings(web: &PathBuf, dev_login: bool) -> AppSettings {
+        AppSettings {
+            web_dir: web.clone(),
+            files_root: web.clone(),
+            dev_login,
+            mailer: Arc::new(Mailer::Outbox { dir: web.join("outbox"), from: "tpt-comms@localhost".into() }),
+            public_url: "http://127.0.0.1:8080".into(),
+        }
+    }
+
     #[tokio::test]
     async fn dev_login_is_off_by_default_and_gives_a_working_session_when_on() {
         let conn = Connection::open_in_memory().unwrap();
@@ -171,7 +186,7 @@ mod tests {
         let web = temp_web_dir();
 
         // Off: the route does not exist.
-        let off = app(db.clone(), Arc::new(Hub::new()), Arc::new(Presence::new()), web.clone(), web.clone(), false);
+        let off = app(db.clone(), Arc::new(Hub::new()), Arc::new(Presence::new()), test_settings(&web, false));
         let r = warp::test::request()
             .method("POST")
             .path("/api/dev/login")
@@ -181,7 +196,7 @@ mod tests {
         assert_eq!(r.status(), 404);
 
         // On: unknown email is refused, known email gets an HttpOnly session cookie.
-        let on = app(db, Arc::new(Hub::new()), Arc::new(Presence::new()), web.clone(), web.clone(), true);
+        let on = app(db, Arc::new(Hub::new()), Arc::new(Presence::new()), test_settings(&web, true));
         let r = warp::test::request()
             .method("POST")
             .path("/api/dev/login")
@@ -238,14 +253,15 @@ mod tests {
         let conn = db::open(db_file).unwrap();
         seed(&conn, "alice@tpt.local").unwrap();
         let files_root = db_file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-        let routes = app(
-            Arc::new(Mutex::new(conn)),
-            Arc::new(Hub::new()),
-            Arc::new(Presence::new()),
-            PathBuf::from("web/dist"),
-            files_root,
-            true,
-        );
+        // Invite emails go to an outbox folder next to the database. The harness reads them from there.
+        let settings = AppSettings {
+            web_dir: PathBuf::from("web/dist"),
+            files_root: files_root.clone(),
+            dev_login: true,
+            mailer: Arc::new(Mailer::Outbox { dir: files_root.join("outbox"), from: "tpt-comms@localhost".into() }),
+            public_url: format!("http://127.0.0.1:{port}"),
+        };
+        let routes = app(Arc::new(Mutex::new(conn)), Arc::new(Hub::new()), Arc::new(Presence::new()), settings);
         println!("serving on http://127.0.0.1:{port}");
         warp::serve(routes).run(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
     }

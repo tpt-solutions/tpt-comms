@@ -1,14 +1,17 @@
 //! Magic link token validation (spec section 5B and section 6, "Validation").
 //!
-//! The real check belongs to tpt-identity: an Ed25519-signed JWT with a
-//! 15-minute expiry. Until that exists, invites are issued by an admin on this
-//! server and stored in the invites table (see invites.rs). `DbIdentity` checks
-//! them against that table. It does not check a signature. The stub used in the
+//! The spec puts this check in tpt-identity: an Ed25519-signed JWT with a 15-minute
+//! expiry. The external repo does not provide that contract, so this server issues
+//! and checks its own tokens instead (see decisions.md). A token is
+//! `signing::sign(key, "email\nrole\nissued_at\njti")`. `DbIdentity` checks the
+//! signature, the expiry, and the invites row. The row makes each token single use
+//! and lets an admin's failed send be undone by deleting it. The stub used in the
 //! tests is kept so the T6 done-when tests still hold.
 
-use crate::auth::{new_token, token_hash};
+use crate::auth::token_hash;
 use crate::db::Db;
-use rusqlite::{params, OptionalExtension};
+use crate::signing;
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// Magic links expire after 15 minutes (spec section 5B).
 pub const INVITE_LIFETIME_SECS: i64 = 15 * 60;
@@ -42,19 +45,23 @@ pub struct DbIdentity {
 impl IdentityClient for DbIdentity {
     fn validate(&self, token: &str, now: i64) -> Result<Invite, InviteError> {
         let conn = self.db.lock().unwrap();
-        let row: Option<(String, String, i64, Option<i64>)> = conn
+        let key = signing::signing_key(&conn).map_err(|_| InviteError::Tampered)?;
+        let payload = signing::open(&key, token).ok_or(InviteError::Tampered)?;
+        let (email, role, issued_at) = parse_payload(&payload).ok_or(InviteError::Tampered)?;
+        if now - issued_at > INVITE_LIFETIME_SECS {
+            return Err(InviteError::Expired);
+        }
+        // The row must exist: it is deleted if the mail never left, and that makes the token dead.
+        let row: Option<Option<i64>> = conn
             .query_row(
-                "SELECT email, role, issued_at, used_at FROM invites WHERE token_hash = ?1",
+                "SELECT used_at FROM invites WHERE token_hash = ?1",
                 params![token_hash(token)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| r.get(0),
             )
             .optional()
             .ok()
             .flatten();
-        let (email, role, issued_at, used_at) = row.ok_or(InviteError::Tampered)?;
-        if now - issued_at > INVITE_LIFETIME_SECS {
-            return Err(InviteError::Expired);
-        }
+        let used_at = row.ok_or(InviteError::Tampered)?;
         if used_at.is_some() {
             return Err(InviteError::Reused);
         }
@@ -72,15 +79,27 @@ impl IdentityClient for DbIdentity {
     }
 }
 
-/// Stores a new invite for `email` and returns the token. The token is shown once; only its hash is kept.
-pub fn store_invite(
-    conn: &rusqlite::Connection,
+/// Splits the signed payload into (email, role, issued_at). The jti is kept only to make each token unique.
+fn parse_payload(payload: &str) -> Option<(String, String, i64)> {
+    let mut parts = payload.splitn(4, '\n');
+    let email = parts.next()?.to_string();
+    let role = parts.next()?.to_string();
+    let issued_at = parts.next()?.parse::<i64>().ok()?;
+    parts.next()?; // jti must be present
+    Some((email, role, issued_at))
+}
+
+/// Creates a signed invite token for `email` and records it as unused. Returns the token.
+pub fn issue_token(
+    conn: &Connection,
     issued_by: &str,
     email: &str,
     role: &str,
     now: i64,
 ) -> rusqlite::Result<String> {
-    let token = new_token();
+    let key = signing::signing_key(conn)?;
+    let jti = uuid::Uuid::new_v4().simple().to_string();
+    let token = signing::sign(&key, &format!("{email}\n{role}\n{now}\n{jti}"));
     conn.execute(
         "INSERT INTO invites (token_hash, email, role, issued_by, issued_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![token_hash(&token), email, role, issued_by, now],
@@ -88,10 +107,17 @@ pub fn store_invite(
     Ok(token)
 }
 
+/// Deletes an invite row. Used when the mail cannot be sent, so the link never works.
+pub fn revoke_token(conn: &Connection, token: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM invites WHERE token_hash = ?1", params![token_hash(token)])?;
+    Ok(())
+}
+
 /// Simple in-memory stand-in, used only by the tests in this module.
 #[cfg(test)]
 mod stub {
     use super::*;
+    use crate::auth::new_token;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -197,11 +223,20 @@ mod tests {
         let db: Db = std::sync::Arc::new(std::sync::Mutex::new(conn));
         let identity = DbIdentity { db: db.clone() };
 
-        let good = store_invite(&db.lock().unwrap(), "admin", "new@tpt.local", "member", T0).unwrap();
-        let expired = store_invite(&db.lock().unwrap(), "admin", "old@tpt.local", "member", T0).unwrap();
-        let bad = format!("{good}x");
+        let good = issue_token(&db.lock().unwrap(), "admin", "new@tpt.local", "member", T0).unwrap();
+        let expired = issue_token(&db.lock().unwrap(), "admin", "old@tpt.local", "member", T0).unwrap();
+        let revoked = issue_token(&db.lock().unwrap(), "admin", "gone@tpt.local", "member", T0).unwrap();
+        revoke_token(&db.lock().unwrap(), &revoked).unwrap();
 
+        // Changed text fails the signature check.
+        let bad = format!("{good}x");
         assert_eq!(identity.validate(&bad, T0), Err(InviteError::Tampered));
+        // A correctly signed token that was never recorded (or was revoked) is refused.
+        assert_eq!(identity.validate(&revoked, T0), Err(InviteError::Tampered));
+        // A token signed with another key is refused.
+        let other_key = signing::sign(b"a different key of at least 32 bytes", "x\nmember\n1\nj");
+        assert_eq!(identity.validate(&other_key, T0), Err(InviteError::Tampered));
+
         assert_eq!(identity.validate(&expired, T0 + INVITE_LIFETIME_SECS + 1), Err(InviteError::Expired));
         assert_eq!(
             identity.validate(&good, T0 + 1).unwrap(),

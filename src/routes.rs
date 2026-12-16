@@ -209,7 +209,7 @@ pub fn content_disposition(name: &str) -> String {
 }
 
 /// Runs blocking database and disk work off the async runtime.
-async fn blocking<T, F>(work: F) -> Result<T, StatusCode>
+pub(crate) async fn blocking<T, F>(work: F) -> Result<T, StatusCode>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
