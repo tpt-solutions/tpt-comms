@@ -1,0 +1,28 @@
+# tpt-comms: open questions (answered)
+
+Certainty: **95%**. Build gate met. todo.md has been written.
+
+1. Other repos: tpt-mesh, tpt-identity and tpt-swarm exist on GitHub. Their section 5 changes are not made by this project. tpt-comms is tested against stubs.
+2. Frontend: vanilla Web Components with TypeScript, served by the backend (default).
+3. Encryption: tunnel encryption only for the MVP (default).
+4. Users: under 50, admin and member roles (default).
+5. Presence timeout: 30 seconds (default).
+6. Session lifetime: 24 hours (default).
+7. Upload limit: 100 MB per file (default).
+8. Mesh checks: configured stub addresses (default).
+
+Open point carried forward: the TypeScript compiler is Apache-2.0 (see decisions.md).
+
+## 2026-12-10: T11 needs a SHA-256 crate (decision needed)
+- Task T11 requires a download whose SHA-256 matches the upload. The approved manifest (spec section 3) has no hashing crate.
+- Option A (recommended): add `sha2 = "0.10"` (dual MIT OR Apache-2.0, consumed under MIT, the same rule as ryu). It passes the licence check, and the change is one line in Cargo.toml. It changes the approved manifest, so it needs your OK.
+- Option B: hand-write SHA-256 in the project. No dependency change, but it is code to maintain and test, and I would not recommend it.
+- Until you answer: T11 stays unticked. The 100 MB limit and the storage path (T11 parts, src/files.rs) are built and tested. The upload route, download route and the files table row wait on the hash.
+
+## 2026-12-10: T13 needs a licence decision on TypeScript (decision needed)
+- T13 builds the web client with TypeScript. The spec (section 2B) names TypeScript, but section 1 says zero Apache-2.0 dependencies. The TypeScript compiler (npm package `typescript`) is Apache-2.0-only.
+- Option A: install TypeScript as a build-time tool only (not shipped in the binary), and record that exception in REPORT.md. This is the earlier decision, still open.
+- Option B (recommended if the rule is strict): write the client in plain JavaScript with no compiler, so there is no Apache-2.0 package in the project at all. The spec's "TypeScript" line would then be dropped.
+- Option C: a TypeScript-compatible tool that is MIT (for example esbuild, which is MIT, with TypeScript syntax). It keeps TypeScript source but is a different toolchain from the one the spec names.
+- Also needed for T13: the server start-up (main.rs) that serves the static files and routes. Not built yet. I will build it once you answer.
+- Until you answer: T13 stays unticked. T14 depends on it.

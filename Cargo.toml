@@ -1,0 +1,33 @@
+[package]
+name = "tpt-comms-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+# Async Runtime (MIT)
+tokio = { version = "1", features = ["full"] }
+
+# Web Framework (Strictly MIT)
+warp = { version = "0.4", features = ["server", "websocket", "test"] }
+
+
+# Serialization (MIT OR Apache-2.0, consumed strictly under MIT)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Database (Strictly MIT)
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+# Utilities (Strictly MIT or BSD)
+uuid = { version = "1.0", features = ["v4", "serde"] } # MIT/Apache, consumed as MIT
+time = { version = "0.3", features = ["formatting"] }        # MIT OR Apache-2.0, consumed as MIT. Replaces chrono (RUSTSEC-2026-0543), approved 2026-12-16.
+tracing = "0.1"                                         # MIT
+tracing-subscriber = "0.3"                              # MIT
+
+# SHA-256 for file integrity (MIT OR Apache-2.0, consumed as MIT). Added on the person's approval, 2026-12-10.
+sha2 = "0.10"
+
+[dev-dependencies]
+# WebSocket client for the server tests only (Strictly MIT). Not in the production build.
+tokio-tungstenite = "0.20"

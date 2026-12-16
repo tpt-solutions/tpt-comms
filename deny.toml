@@ -1,0 +1,16 @@
+# Licence audit for tpt-comms (spec section 1 and section 3).
+# Rule: no Apache-2.0-only crates. Dual-licensed crates pass when one of
+# their licences is on this list (they are consumed under that licence,
+# for example ryu "Apache-2.0 OR BSL-1.0" is consumed under BSL-1.0).
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "Unicode-3.0",
+    # Added 2026-12-10 for the Leptos client (slotmap, a Leptos dependency). Permissive, not Apache-only.
+    "Zlib",
+]

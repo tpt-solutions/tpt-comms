@@ -1,0 +1,81 @@
+Design Specification: tpt-comms
+1. Core Principles
+Mesh-Native: Binds exclusively to the tpt-mesh TUN interface (e.g., 100.64.x.x). Zero public internet exposure, no reverse proxies, no public SSL certificates required.
+Absolute Supply Chain Control: Zero exclusively Apache-2.0 licensed dependencies. Dual-licensed crates are explicitly consumed under their MIT/BSD terms.
+Zero-Config Deployment: A single Rust binary with an embedded SQLite database. Deploys instantly to a desktop or a $5/mo VPS.
+Sovereign Identity: Onboarding and authentication are delegated entirely to tpt-identity via cryptographically signed, time-bound magic links.
+2. System Architecture
+A. Backend (tpt-comms-server)
+Language: Rust
+Runtime: tokio (consumed strictly under MIT)
+Web Framework: warp (Strictly MIT) or axum (Dual-licensed, explicitly consumed under MIT). warp is recommended for absolute purity.
+Real-time: tokio-tungstenite (Strictly MIT) for WebSocket connections.
+Database: rusqlite (Strictly MIT) wrapping SQLite (Public Domain). Provides ACID compliance, zero external database dependencies, and trivial backups (just copy the .sqlite3 file).
+File Storage: Local filesystem (organized by user/channel ID) with optional integration to an S3-compatible API via rust-s3 (consumed under MIT).
+B. Frontend (tpt-comms-web)
+Language: TypeScript
+Framework: Svelte or Vanilla Web Components (avoids heavy frameworks like React/Angular, minimizing the dependency tree).
+Delivery: Served statically directly by the Rust backend, or bundled as a lightweight Tauri desktop app (leveraging your existing Tauri knowledge from tpt-mesh).
+C. Networking Layer
+Relies 100% on tpt-mesh. The backend listens only on the mesh IP (e.g., 100.64.0.1:8080). Clients connect via http://100.64.0.1:8080 or a local MagicDNS name (e.g., http://comms.tpt.local).
+3. Strict Dependency Manifest (Cargo.toml Audit)
+This is the approved, audited list of inbound dependencies for the Rust backend. All dual-licensed crates are legally consumed under their MIT terms.
+[dependencies]
+# Async Runtime (MIT)
+tokio = { version = "1", features = ["full"] }
+
+# Web Framework (Strictly MIT)
+warp = "0.3"
+
+# Real-time WebSockets (Strictly MIT)
+tokio-tungstenite = "0.20"
+
+# Serialization (MIT OR Apache-2.0, consumed strictly under MIT)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Database (Strictly MIT)
+rusqlite = { version = "0.30", features = ["bundled"] }
+
+# Utilities (Strictly MIT or BSD)
+uuid = { version = "1.0", features = ["v4", "serde"] } # MIT/Apache, consumed as MIT
+chrono = { version = "0.4", features = ["serde"] }      # MIT/Apache, consumed as MIT
+tracing = "0.1"                                         # MIT
+tracing-subscriber = "0.3"                              # MIT
+
+Note: A cargo-deny configuration will be added to the repo to automatically block any future PRs that introduce Apache-2.0-only crates.
+4. Core Features (MVP)
+Workspaces & Channels: Hierarchical organization (e.g., #general, #engineering).
+Direct Messaging: 1-on-1 encrypted messaging.
+Real-time Presence: Online/offline status derived from tpt-mesh node heartbeat.
+File Sharing: Drag-and-drop upload, stored locally or on a designated TPT storage node.
+Magic Link Onboarding: Email-based, single-use login that automatically provisions the user's session.
+5. Required Additions to Existing Repos
+To make tpt-comms function seamlessly, the following targeted updates must be made to your existing TPT repositories:
+A. tpt-mesh (Rust)
+Purge ring: Replace any remaining ring dependencies with the pure-Rust, permissively licensed stack:
+x25519-dalek (BSD-3-Clause) for key exchange.
+chacha20poly1305 (MIT) for symmetric encryption.
+blake2 (CC0-1.0 / MIT) for hashing.
+Local Service Discovery: Add a lightweight mDNS/Bonjour broadcast (using the mdns-sd crate, MIT) so tpt-comms can automatically discover the local mesh IP of the host machine without hardcoding 100.x.x.x addresses.
+Node ID Exposure: Expose the local tpt-mesh Node ID via a local Unix socket or HTTP endpoint (e.g., http://127.0.0.1:51820/status) so tpt-comms can verify that the incoming HTTP request is genuinely originating from an authenticated mesh node.
+B. tpt-identity (Go)
+Magic Link Generation Endpoint:
+POST /api/v1/invites/comms
+Generates a cryptographically signed JWT (using Ed25519) containing the email, role, and a 15-minute expiration.
+Triggers an email dispatch (can be delegated to tpt-swarm if you use it for background jobs).
+Token Validation Endpoint:
+POST /api/v1/invites/validate
+tpt-comms sends the JWT here upon user click. tpt-identity validates the signature, creates the user record in the central DB if it doesn't exist, and returns a session token to tpt-comms.
+Mesh Key Binding: Add a mesh_public_key field to the user profile. When a user accepts an invite, their tpt-mesh client submits its public key, which tpt-identity binds to their account. This allows tpt-comms to enforce that only authorized mesh nodes can establish WebSocket connections.
+C. tpt-swarm (Go) [Optional but Recommended]
+Email Dispatch Worker: If you don't want tpt-identity to handle synchronous email sending, add a lightweight job queue message (e.g., via NATS or Redis) that tpt-swarm listens to, handling the actual SMTP delivery of the magic links. This keeps tpt-identity highly available and stateless.
+6. The End-to-End Onboarding Flow
+Invite: Admin clicks "Invite User" in tpt-comms.
+Generation: tpt-comms requests a magic link from tpt-identity. tpt-identity generates the JWT and emails it to newuser@domain.com.
+Mesh Setup: The email contains two links:
+Link A: Download/configure tpt-mesh client (if not already installed).
+Link B: The actual tpt-comms magic link (e.g., https://comms.tpt.local/onboard?token=xyz).
+Validation: User clicks Link B. The tpt-comms frontend sends the token to the tpt-comms backend, which proxies it to tpt-identity for validation.
+Session Creation: Upon successful validation, tpt-comms creates a secure, HTTP-only session cookie tied to the user's mesh IP/Node ID.
+Access: The user is instantly dropped into the chat interface. All subsequent WebSocket traffic is authenticated via this session cookie and inherently secured by the tpt-mesh WireGuard/QUIC tunnel.

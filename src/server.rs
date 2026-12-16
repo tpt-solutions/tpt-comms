@@ -1,0 +1,228 @@
+//! Server routes and seeding (spec sections 2A, 2B, 2C).
+//!
+//! The app serves the API, the WebSocket, and the static web client from one
+//! address. A dev login route exists only when TPT_COMMS_DEV_LOGIN=1. It is a
+//! stand-in until tpt-identity onboarding is wired in (see decisions.md).
+
+use crate::api;
+use crate::auth::{cookie_reply, create_session, handle_rejection, now};
+use crate::chat::{self, Hub};
+use crate::db::Db;
+use crate::presence::Presence;
+use crate::routes;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use warp::filters::BoxedFilter;
+use warp::{http::StatusCode, reply::Response, Filter, Reply};
+
+#[derive(Deserialize)]
+struct DevLogin {
+    email: String,
+}
+
+fn with_db(db: Db) -> impl Filter<Extract = (Db,), Error = Infallible> + Clone {
+    warp::any().map(move || db.clone())
+}
+
+/// POST /api/dev/login {"email": ...}. Sets the session cookie for an existing user.
+/// Returns 404 unless `enabled` is true.
+fn dev_login_route(db: Db, enabled: bool) -> BoxedFilter<(Response,)> {
+    warp::post()
+        .and(warp::path!("api" / "dev" / "login"))
+        .and(warp::addr::remote())
+        .and(warp::body::json::<DevLogin>())
+        .and(with_db(db))
+        .map(move |remote: Option<SocketAddr>, body: DevLogin, db: Db| -> Response {
+            if !enabled {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let conn = db.lock().unwrap();
+            let user: Option<String> = match conn
+                .query_row("SELECT id FROM users WHERE email = ?1", params![body.email], |r| r.get(0))
+                .optional()
+            {
+                Ok(u) => u,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            let Some(user_id) = user else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            let ip = remote.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".into());
+            match create_session(&conn, &user_id, &ip, now()) {
+                Ok(token) => cookie_reply(&token).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        })
+        .boxed()
+}
+
+/// The whole server: API, history, files, presence, WebSocket, dev login, and the
+/// static web client at `/`. `files_root` is the folder that holds the files/ tree.
+pub fn app(
+    db: Db,
+    hub: Arc<Hub>,
+    presence: Arc<Presence>,
+    web_dir: PathBuf,
+    files_root: PathBuf,
+    dev_login: bool,
+) -> BoxedFilter<(Response,)> {
+    let api = api::routes(db.clone());
+    let extra = routes::routes(db.clone(), presence, files_root);
+    let ws = chat::ws_route(db.clone(), hub);
+    let login = dev_login_route(db, dev_login);
+    let files = warp::get()
+        .and(warp::fs::dir(web_dir))
+        .map(|file: warp::fs::File| file.into_response())
+        .boxed();
+    api.or(extra)
+        .unify()
+        .boxed()
+        .or(ws)
+        .unify()
+        .boxed()
+        .or(login)
+        .unify()
+        .boxed()
+        .or(files)
+        .unify()
+        .boxed()
+        .recover(recovered)
+        .unify()
+        .boxed()
+}
+
+/// handle_rejection, with its reply turned into a plain Response.
+pub async fn recovered(err: warp::Rejection) -> Result<Response, Infallible> {
+    handle_rejection(err).await.map(|reply| reply.into_response())
+}
+
+/// Creates an admin user (if missing), a workspace "TPT" with channel "general"
+/// (if there is no workspace yet), and makes the user a member of it.
+pub fn seed(conn: &Connection, email: &str) -> rusqlite::Result<String> {
+    let existing: Option<String> = conn
+        .query_row("SELECT id FROM users WHERE email = ?1", params![email], |r| r.get(0))
+        .optional()?;
+    let user_id = match existing {
+        Some(id) => id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO users (id, email, role, created_at) VALUES (?1, ?2, 'admin', ?3)",
+                params![id, email, crate::clock::now_rfc3339()],
+            )?;
+            id
+        }
+    };
+    let workspace_count: i64 = conn.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))?;
+    if workspace_count == 0 {
+        let now_text = crate::clock::now_rfc3339();
+        let ws_id = uuid::Uuid::new_v4().to_string();
+        let ch_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'TPT', ?2)",
+            params![ws_id, now_text],
+        )?;
+        conn.execute(
+            "INSERT INTO channels (id, workspace_id, name, created_at) VALUES (?1, ?2, 'general', ?3)",
+            params![ch_id, ws_id, now_text],
+        )?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO memberships (user_id, channel_id)
+         SELECT ?1, id FROM channels WHERE name = 'general'",
+        params![user_id],
+    )?;
+    Ok(format!("seeded {email}: admin, member of #general"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use std::sync::Mutex;
+
+    fn temp_web_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tpt-comms-web-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<!DOCTYPE html><html><body>tpt-comms</body></html>").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn dev_login_is_off_by_default_and_gives_a_working_session_when_on() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        seed(&conn, "alice@tpt.local").unwrap();
+        let db: Db = Arc::new(Mutex::new(conn));
+        let web = temp_web_dir();
+
+        // Off: the route does not exist.
+        let off = app(db.clone(), Arc::new(Hub::new()), Arc::new(Presence::new()), web.clone(), web.clone(), false);
+        let r = warp::test::request()
+            .method("POST")
+            .path("/api/dev/login")
+            .json(&serde_json::json!({ "email": "alice@tpt.local" }))
+            .reply(&off)
+            .await;
+        assert_eq!(r.status(), 404);
+
+        // On: unknown email is refused, known email gets an HttpOnly session cookie.
+        let on = app(db, Arc::new(Hub::new()), Arc::new(Presence::new()), web.clone(), web.clone(), true);
+        let r = warp::test::request()
+            .method("POST")
+            .path("/api/dev/login")
+            .json(&serde_json::json!({ "email": "nobody@tpt.local" }))
+            .reply(&on)
+            .await;
+        assert_eq!(r.status(), 401);
+
+        let r = warp::test::request()
+            .method("POST")
+            .path("/api/dev/login")
+            .json(&serde_json::json!({ "email": "alice@tpt.local" }))
+            .reply(&on)
+            .await;
+        assert_eq!(r.status(), 200);
+        let set_cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+        // The cookie works on the API: alice sees the seeded workspace.
+        let r = warp::test::request()
+            .path("/api/workspaces")
+            .header("cookie", cookie)
+            .reply(&on)
+            .await;
+        assert_eq!(r.status(), 200);
+        assert!(String::from_utf8_lossy(r.body()).contains("TPT"));
+
+        // Without the cookie, the API still says 401.
+        let r = warp::test::request().path("/api/workspaces").reply(&on).await;
+        assert_eq!(r.status(), 401);
+
+        // The web client is served at the root.
+        let r = warp::test::request().path("/").reply(&on).await;
+        assert_eq!(r.status(), 200);
+        assert!(String::from_utf8_lossy(r.body()).contains("tpt-comms"));
+
+        let _ = std::fs::remove_dir_all(&web);
+    }
+
+    #[test]
+    fn seed_creates_admin_and_general_channel_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        seed(&conn, "alice@tpt.local").unwrap();
+        seed(&conn, "alice@tpt.local").unwrap();
+        let channels: i64 = conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0)).unwrap();
+        let members: i64 = conn.query_row("SELECT COUNT(*) FROM memberships", [], |r| r.get(0)).unwrap();
+        let role: String = conn
+            .query_row("SELECT role FROM users WHERE email = 'alice@tpt.local'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((channels, members, role.as_str()), (1, 1, "admin"));
+    }
+}
