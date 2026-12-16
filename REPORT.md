@@ -56,7 +56,7 @@ this machine has none, so the mesh bind and live presence are still unverified.
   then the newcomer signs in), and no JavaScript errors. The screenshot is `browser-run/browser-run.png`.
 - Not covered: the tpt-mesh bind (needs a 100.64.x.x address) and presence. The heartbeat
   route accepts only mesh addresses, so no one shows as online in this run.
-- The client has no CSS yet. The screenshot shows plain HTML.
+- The client has a stylesheet (web/style.css, light and dark). Layout checked in the screenshot at 1200 px wide; the narrow layout is not screenshotted.
 
 ## Known gaps
 - **Invites use an internal signature and mail, not the spec's.** tpt-identity and tpt-swarm do not
@@ -95,3 +95,7 @@ this machine has none, so the mesh bind and live presence are still unverified.
 - Invite accept and dev login are limited to 20 attempts per address per 15 minutes (429 after that).
 - Evidence: 69 server tests pass (1 ignored harness). Browser run 11/11 on a fresh database.
 - Still open: the mesh bind and live presence (need a tpt-mesh address on the test machine).
+
+## Styling (2026-12-17)
+- `web/style.css` (linked with a Trunk `data-trunk` tag, so it is fingerprinted into web/dist). Light and dark via the system setting. Grid layout: sidebar, messages, members, search, files. Stacks on narrow screens (below 820 px).
+- Evidence: trunk build ok, browser run 11/11 on a fresh database, screenshot checked at 1200 px.

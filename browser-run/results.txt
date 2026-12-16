@@ -1,4 +1,4 @@
-Browser run, 2026-12-17 (after hardening: device ID on every request), headless Chrome, 127.0.0.1:8080 (harness, fresh database, not the mesh bind)
+Browser run, 2026-12-17 (after hardening and styling; screenshot shows the styled client), headless Chrome, 127.0.0.1:8080 (harness, fresh database, not the mesh bind)
 PASS sign in shows the channel list
 PASS channel message sent and shown live (over the WebSocket, bound to this browser's device ID)
 PASS history shows the message after reload
