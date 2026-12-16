@@ -245,3 +245,14 @@
   - Bot posts (spec 5C, tpt-swarm): src/bots.rs. Bots post with their own tokens.
 - Stale comments that still said "until tpt-identity is wired in" were corrected (server.rs, README). The dev login is test-only and remains off by default.
 - Still not built: tpt-mesh node-ID binding (spec 5A) and the mesh-key binding from spec 5B. Neither depends on tpt-identity or tpt-swarm, and both need a separate decision.
+
+## 2026-12-17: mesh node ID and device binding (internal, for spec 5A and 5B)
+- Asked for: the spec's mesh node check (5A) and mesh key binding (5B), built internally, since tpt-mesh and tpt-identity do not offer them.
+- Choice: a device ID per browser. The browser makes 16 random bytes (window.crypto), keeps them in local storage (key tpt-node-id), and sends them on accept, dev login, the WebSocket (?node=) and the heartbeat (?node=). The server stores only SHA-256 of the ID, in users.mesh_node_hash, with a unique index. One device per user, one user per device.
+- Why this and not a key pair: no approved crate signs with Ed25519, and a shared-secret HMAC would need a per-device secret the server could not check without storing it. A bound random ID gives the same guarantee for this use: a stolen session cookie cannot open the socket or heartbeat from another device.
+- Enforcement: the WebSocket and the heartbeat need the session cookie, the mesh address (for the heartbeat), and the bound ID. A missing or different ID gets 401. Dev login binds the device too.
+- Limit: the HTTP API (history, files, search, downloads) still checks only the cookie and the session. Extending it means sending the ID on every request. Not done.
+- Lost device: an admin calls POST /api/users/{id}/reset-device. It clears the binding and ends the user's sessions, so the person needs a new invite on the new device.
+- Consumed invites: an invite is used up once it validates, so a device refused with 403 uses it up too. A malformed device ID is refused before the invite is used.
+- Migration: an existing database gets the users.mesh_node_hash column at start-up (init()). Existing users are unbound until their next accept or sign-in.
+- Tests: 67 pass (7 new: binding rules, hash storage, a second device refused, reset ends sessions, WebSocket refused without or with the wrong device, migration). Browser run 11/11 on a fresh database, with the newcomer's storage cleared before the invite opens.

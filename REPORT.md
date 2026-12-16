@@ -82,3 +82,9 @@ this machine has none, so the mesh bind and live presence are still unverified.
 - **Live-browser check of history, roster and files** is still to do (see T13).
 - **tokio-tungstenite** is a dev-dependency only. Its removal would mean rewriting the
   WebSocket tests on `warp::test::ws()`, which still uses tungstenite inside warp.
+
+## Device binding (2026-12-17, internal version of spec 5A and 5B)
+- Each browser keeps a random device ID. The server stores its hash on one user. The WebSocket and heartbeat need the session cookie and the bound ID (`?node=`). Accept and dev login bind the device.
+- `POST /api/users/{id}/reset-device` (admin) clears the binding and ends the user's sessions.
+- Gap: the HTTP API (history, files, search) is checked by cookie and session only, not the device.
+- Evidence: 67 server tests pass (1 ignored harness). Browser run 11/11 on a fresh database.

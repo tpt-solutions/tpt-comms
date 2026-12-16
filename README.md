@@ -19,7 +19,7 @@ design and [REPORT.md](REPORT.md) for what is built and what is not.
 cd web; trunk build --release; cd ..
 
 # 2. Start the server on your tpt-mesh address, with your first admin.
-#    -DevLogin turns on sign-in by email, for testing only. Real people sign in through invite links.
+#    -DevLogin turns on sign-in by email, for testing only. Real people sign in through invite links, on the device they accept on.
 .\scripts\run.ps1 -Bind 100.64.0.1:8080 -Seed you@example.com -DevLogin
 
 # 3. Open http://100.64.0.1:8080 from a machine on the mesh and sign in with that email
@@ -74,6 +74,10 @@ they are used. The outbox is the only delivery path until a relay is set.
   address (through `TPT_COMMS_SMTP`, or to the outbox folder). The admin never sees the link.
   The link works once, within 15 minutes. Opening it creates the account, adds the person to
   #general and signs them in. If the email cannot be sent, no invite is kept.
+- **Devices.** Each browser makes a random device ID and keeps it in local storage. The server
+  binds it to one account on the first accept or sign-in. Another browser cannot use that account
+  (403 on accept). If a browser's storage is cleared, an admin resets the device with
+  `POST /api/users/{id}/reset-device`, and the person accepts a new invite.
 - **Bots.** An admin creates a bot for one channel and gets its token once. The bot posts with
   `Authorization: Bearer <token>`. Its messages show live to the channel. Revoke a bot to stop it.
 
@@ -93,14 +97,15 @@ All routes need a session cookie (from sign-in) except `/api/health`.
 | `GET /api/channels/{id}/files` | member | Files in the channel, newest first. |
 | `POST /api/files?channel=..&name=..` | member | Upload the request body. Returns `201 {"id"}`. |
 | `GET /api/files/{id}` | member | Download. |
-| `POST /api/presence/heartbeat` | signed in, from the session's mesh address | Presence heartbeat. |
+| `POST /api/presence/heartbeat?node=..` | signed in, from the session's mesh address, on the bound device | Presence heartbeat. |
 | `GET /api/search?q=..&channel=..` | signed in | Search channel messages you can see. `channel` is optional. |
 | `POST /api/invites` `{"email","role"}` | admin | Create an invite and email the link. Returns `201 {"sent_to","delivery","expires_in_seconds"}`. No token or link in the reply. 503 if the mail could not be sent. |
-| `POST /api/invites/accept` `{"token"}` | no session | Accept an invite. Returns 200 and sets the session cookie. 410 if expired or used. |
+| `POST /api/invites/accept` `{"token","node_id"}` | no session | Accept an invite on this device. Returns 200 and sets the session cookie. 410 if expired or used. 403 if the account or device belongs to another. |
+| `POST /api/users/{id}/reset-device` | admin | Unbind a user's device and end their sessions, so they accept a new invite. Returns 204. |
 | `POST /api/bots` `{"name","channel_id"}` | admin | Create a bot. Returns `201 {"user_id","token"}`. The token is shown once. |
 | `POST /api/bots/{user_id}/revoke` | admin | Stop a bot's token. Returns 204. |
 | `POST /api/bot/messages` `{"body"}` | bot token (Bearer) | Post to the bot's channel. Returns `201 {"id"}`. |
-| `ws://…/ws` | signed in | Live messages. Send `{"channel": id, "body": "..."}` or `{"to": user_id, "body": "..."}`. |
+| `ws://…/ws?node=..` | signed in, on the bound device | Live messages. Send `{"channel": id, "body": "..."}` or `{"to": user_id, "body": "..."}`. |
 
 ## Backup and restore
 
@@ -121,7 +126,7 @@ All routes need a session cookie (from sign-in) except `/api/health`.
 ```powershell
 .\scripts\check.ps1              # web build, tests, release build, licence and advisory audit
 .\scripts\check.ps1 -SkipDeny    # the same, without the audit (for offline work)
-cargo test                       # server tests only (60 tests; 1 ignored browser harness)
+cargo test                       # server tests only (67 tests; 1 ignored browser harness)
 ```
 
 The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.md) and
@@ -135,7 +140,8 @@ The project's working notes are in [todo.md](todo.md), [decisions.md](decisions.
 - Sign-in by email (`TPT_COMMS_DEV_LOGIN`) is still a stand-in for testing.
 - The browser run (`browser-run/`) passes on loopback only. The mesh bind is not tested: it needs
   a tpt-mesh address on the test machine (see OPEN_QUESTIONS.md).
-- Presence is from browser heartbeats. The tpt-mesh node check is not built yet.
+- Presence is from browser heartbeats, sent only from the bound device.
+- Device binding covers the WebSocket and the heartbeat. The HTTP API (history, files, search) is checked by the session cookie and the mesh address only, not the device yet.
 - Sessions are stored in plain text in the database file. Keep the file private.
 
 Full list: [REPORT.md](REPORT.md).
