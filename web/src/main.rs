@@ -86,8 +86,15 @@ struct ChatLine {
 type Socket = StoredValue<Option<WebSocket>, LocalStorage>;
 
 /// GET a JSON route on this server. Err carries a short message for the status line.
+/// Adds this browser's device ID to an API path. Every guarded route needs it (see auth.rs).
+fn with_node(path: &str) -> String {
+    let node = node_id().unwrap_or_default();
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}node={node}")
+}
+
 async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    let resp = Request::get(url).send().await.map_err(|e| e.to_string())?;
+    let resp = Request::get(&with_node(url)).send().await.map_err(|e| e.to_string())?;
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -159,7 +166,7 @@ struct Sent {
 /// Creates an invite (admins only). The server emails the link. Returns a status line for the admin.
 async fn create_invite(email: &str, role: &str) -> Result<String, String> {
     let body = serde_json::json!({ "email": email, "role": role });
-    let resp = Request::post("/api/invites")
+    let resp = Request::post(&with_node("/api/invites"))
         .json(&body)
         .map_err(|e| e.to_string())?
         .send()
@@ -183,7 +190,8 @@ async fn create_invite(email: &str, role: &str) -> Result<String, String> {
 
 /// Searches messages in one channel. Empty channel means no channel filter.
 async fn run_search(text: &str, channel: &str) -> Result<Vec<HistoryItem>, String> {
-    let mut params: Vec<(&str, &str)> = vec![("q", text)];
+    let node = node_id().unwrap_or_default();
+    let mut params: Vec<(&str, &str)> = vec![("q", text), ("node", node.as_str())];
     if !channel.is_empty() {
         params.push(("channel", channel));
     }
@@ -401,8 +409,9 @@ fn App() -> impl IntoView {
         status.set(format!("Uploading {name}..."));
         input.set_value("");
         spawn_local(async move {
+            let node = node_id().unwrap_or_default();
             let sent = match Request::post("/api/files")
-                .query([("channel", channel_id.as_str()), ("name", name.as_str())])
+                .query([("channel", channel_id.as_str()), ("name", name.as_str()), ("node", node.as_str())])
                 .body(file)
             {
                 Ok(req) => req.send().await.map_err(|e| e.to_string()),
@@ -583,7 +592,7 @@ fn App() -> impl IntoView {
                                         .into_iter()
                                         .map(|f| {
                                             let uploader = display_name(&members, &f.uploader_id);
-                                            let href = format!("/api/files/{}", f.id);
+                                            let href = with_node(&format!("/api/files/{}", f.id));
                                             view! {
                                                 <li>
                                                     <a href=href download=f.file_name.clone()>{f.file_name.clone()}</a>
