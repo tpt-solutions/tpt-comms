@@ -62,3 +62,5 @@ Scope: this project writes only inside tpt-comms. Section 5 changes live in tpt-
 - [ ] T14. Release check
   - Depends on: T2, T12, T13
   - Done when: `cargo build --release` succeeds, `cargo deny check` passes, and REPORT.md is written
+
+Status 2026-12-16: T13 build, routes, history, presence, file upload and download are in place (see REPORT.md). Only the browser run is open: it needs a tpt-mesh address on the test machine (decision needed, OPEN_QUESTIONS.md). T14 waits on it.

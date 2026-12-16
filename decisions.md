@@ -166,3 +166,52 @@
 - Finding: the server code does not use it, but the WebSocket tests in src/chat.rs use it as a client (connect_async, tungstenite error types for the 401 checks).
 - Choice: moved to [dev-dependencies]. It is out of the production build. A full removal would mean rewriting those tests on warp::test::ws(), which uses tungstenite inside warp anyway, so the crate stays in the tree.
 - Evidence: cargo test 27 passed. cargo build --release passes. cargo deny check exit 0 (advisories, bans, licenses, sources ok).
+
+## 2026-12-16: review pass, stubs and todos closed where this project controls them
+- Found: the HTTP routes for file upload and download, the heartbeat, and message history were
+  not wired (REPORT.md). Without history a page reload lost the conversation.
+- Built: src/routes.rs with history, channel files, upload, download, heartbeat, roster and
+  health. server::app takes the presence state and the files root.
+- Choice: no magic link route. Validation exists behind a trait (invite.rs). A route now would
+  mean a second sign-in path that cannot check the Ed25519 signature the spec requires.
+  Waits for the tpt-identity contract. invite.rs is `allow(dead_code)` until a route uses it.
+- Choice: history is the latest 100 messages, oldest first, ordered by rowid. created_at is not
+  used for ordering because its fractional digits vary.
+- Choice: history, roster and file list are for members only. Admins who are not members
+  cannot read a channel's messages (consistent with posting). This is a design choice to confirm.
+- Choice: heartbeat counts only when the request comes from a mesh address that matches the
+  session's mesh IP. Partial spec 5A check. The node-ID check waits for tpt-mesh.
+- Choice: upload is limited at the HTTP layer (413) and in files::store (100 MB). Download is
+  sent as an attachment with nosniff.
+- Choice: backup uses VACUUM INTO. It reads in one transaction, so it is safe while the server
+  runs. This closes the "copy while writing" gap in T12. Files are not in the backup.
+- Choice: doctor checks configuration and the database. It does not check that the bind
+  address exists on this machine (no interface API in the approved manifest). It says so.
+- Choice: tracing_subscriber is used for start-up logs, so the unused-dependency warnings go
+  away without changing the approved manifest.
+- Choice: removed user_for_token (replaced by session_for_token) and fetch (replaced by
+  fetch_named, which also returns the stored name for the download header).
+- Choice: web client gained history, roster with online state, file list and upload, and a
+  heartbeat. Built with Trunk. Not run in a browser (T13).
+- Choice: scripts\check.ps1 clears NO_COLOR for the Trunk call only. Trunk accepts only true or
+  false for NO_COLOR, so a shell with NO_COLOR=1 breaks the build.
+- Evidence: cargo test 36 passed (27 before, 9 new). scripts\check.ps1 exit 0: trunk build,
+  cargo test, cargo build --release, cargo deny check (server) and the web licence check.
+- Open: T13 browser run (mesh address). T14 not ticked.
+
+## 2026-12-16: four follow-ups (scheduled backup, invites, search, bot posts)
+- Scheduled backup: `backup-to <folder>` writes comms-<stamp>.sqlite3 and prunes to TPT_COMMS_BACKUP_KEEP (default 14). Prune only touches comms-*.sqlite3. scripts\backup-now.ps1 wraps it and logs to backup.log. scripts\schedule-backup.ps1 registers a daily task. The task was NOT registered on this machine (it changes system state); the wrapper was tested on scratch data.
+- Invites: the admin creates an invite (POST /api/invites). Only the SHA-256 of the token is stored (invites table). Single use, 15 minutes. DbIdentity implements the existing IdentityClient trait, so the tpt-identity client can replace it. The in-memory StubIdentity is test-only now. Accepting creates the user (role from the invite), joins #general and sets the session cookie. No email: the admin sends the link. Rate limiting not added.
+- Choice: invite validation is a second sign-in path with no signature check. Accepted because the user asked for it, and it is documented as a stand-in for tpt-identity.
+- Search: FTS5 (already enabled in the bundled SQLite) on messages.body, kept in step by triggers. init() rebuilds the index once when it is first created, so older messages are found. Each query word is quoted, so punctuation cannot break the query. Results are limited to channels the user is a member of; direct messages are not searched. Limit 50.
+- Bot posts: a bot is a user row with one token (bot_tokens, hashed). A token can post only to its own channel. Bot messages are stored like any channel message and delivered live. Revoke sets revoked_at. Matches spec section 5C's tpt-swarm use, without tpt-swarm.
+- Bug found and fixed while testing: FTS5 MATCH does not accept a table alias on the left; the query uses the table name. A test also caught a deadlock in my own test (holding the db lock while calling a helper that locks it again).
+- Desktop: "appfront" is not a framework I can find. Not started. Tauri is installed here (cargo-tauri) and the spec names it; asked the user.
+- Evidence: cargo test 50 passed. scripts\check.ps1 exit 0 (trunk build, tests, release build, cargo deny server, web licences). Web wasm contains the new strings.
+- Open: T13 browser run still needs a mesh address. T14 not ticked.
+
+## 2026-12-16: desktop app dropped (option 2 chosen by the person)
+- Tried appfront's webview crate: it only serves bundled files from app://localhost, so the session cookie (SameSite=Strict) and same-origin API calls to the mesh server cannot work.
+- Tried a plain wry/tao window on the server URL (desktop/, not kept): wry pulls in dpi ("Apache-2.0 AND MIT") and tao is Apache-2.0 only. Both break spec section 1 (zero Apache-only). No licence exception added.
+- Decision: no desktop app. The browser is the client. desktop/ was deleted.
+- Open: none for desktop. A PWA (installable from the browser) is a possible later step, not started.

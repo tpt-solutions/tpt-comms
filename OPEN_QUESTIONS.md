@@ -26,3 +26,11 @@ Open point carried forward: the TypeScript compiler is Apache-2.0 (see decisions
 - Option C: a TypeScript-compatible tool that is MIT (for example esbuild, which is MIT, with TypeScript syntax). It keeps TypeScript source but is a different toolchain from the one the spec names.
 - Also needed for T13: the server start-up (main.rs) that serves the static files and routes. Not built yet. I will build it once you answer.
 - Until you answer: T13 stays unticked. T14 depends on it.
+
+## 2026-12-16: where the browser run happens (decision needed, blocks T13 and T14)
+- The server only binds to a tpt-mesh address (100.64.0.0/10). This machine has none, so the
+  browser run cannot happen here. Everything else in T13 is built and builds.
+- Option A (recommended): run tpt-mesh on the test machine, then run `scripts\run.ps1 -Bind <mesh ip>:8080 -DevLogin -Seed <your email>`.
+- Option B: add 100.64.0.1 as a loopback alias on this machine. It is a network change, so it needs your OK.
+- Option C: a test-only bypass of the bind guard. Not recommended.
+- Until you answer: T13 and T14 stay unticked. Nothing else is blocked.
