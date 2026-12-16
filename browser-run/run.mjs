@@ -12,7 +12,9 @@ import { join } from 'node:path';
 // Output folder: the folder this script is in, unless OUT_DIR is set.
 const SCRATCH = process.env.OUT_DIR || dirname(fileURLToPath(import.meta.url));
 writeFileSync(`${SCRATCH}/upload-test.txt`, 'hello from the browser run\n');
-const BASE = 'http://127.0.0.1:8080';
+// Where the server is. Loopback by default; set BASE_URL=http://100.64.0.1:8080 for the mesh test address.
+const BASE = process.env.BASE_URL || 'http://127.0.0.1:8080';
+const MESH = Boolean(process.env.MESH);
 // The server's outbox folder: <harness db folder>/outbox. Required, because the invite link is read from it.
 const OUTBOX = process.env.OUTBOX_DIR;
 if (!OUTBOX) throw new Error('set OUTBOX_DIR to the harness outbox folder (the outbox folder next to the harness database)');
@@ -123,6 +125,12 @@ try {
   await clickChannel('general');
   await waitFor(`[...document.querySelectorAll('ol.messages li')].some(x => x.textContent.includes(${JSON.stringify(msg)}))`, 'history after reload', 20000);
   check('history shows the message after reload', true);
+
+  // 3b. Presence (mesh mode only): alice's heartbeats come from the mesh address, so she shows as online.
+  if (MESH) {
+    await waitFor(`[...document.querySelectorAll('aside.members li.online')].some(x => x.textContent.includes('alice@tpt.local'))`, 'alice online in the member list', 25000);
+    check('presence: alice shows online from her mesh heartbeat', true);
+  }
 
   // 4. Upload a file and see it listed with a download link.
   const doc = await send('DOM.getDocument', { depth: -1 });
